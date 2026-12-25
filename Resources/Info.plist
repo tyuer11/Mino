@@ -11,7 +11,7 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.3.0</string>
     <key>CFBundleVersion</key><string>21</string>
-    <key>SUFeedURL</key><string>https://github.com/tyuer11/Mino-Releases/releases/latest/download/appcast.xml</string>
+    <key>SUFeedURL</key><string>https://github.com/tyuer11/Mino/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key><string>L6ARnjRQyLezJZPJsVTGOT6/5bxf7O+oZlL8cJALbcw=</string>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUScheduledCheckInterval</key><integer>21600</integer>

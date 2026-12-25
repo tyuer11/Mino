@@ -22,6 +22,12 @@ xcuserdata/
 !/output/pdf/
 
 # Local notes, SQLite sidecars and diagnostic files
+.env
+.env.*
+*.pem
+*.p12
+*.key
+*.keychain-db
 *.sqlite
 *.sqlite-*
 *.sqlite3
