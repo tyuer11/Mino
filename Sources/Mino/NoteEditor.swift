@@ -9,6 +9,8 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
     private var colors = MinoColors(dark: false)
     private var accent: NSColor = .controlAccentColor
     var onChecklistChange: ((Int, Int) -> Void)?
+    private var pendingChecklistOrder: DispatchWorkItem?
+    var checklistMotion: ChecklistMotion?
     private var hasTasks = false
     private var hoverArea: NSTrackingArea?
     private var hoveredBox: CGRect? {
@@ -51,8 +53,10 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
 
     init(text: String, typography: NoteTypography = NoteTypography(), changed: @escaping (String) -> Void) {
         textStyle = TextStyle(typography)
-        hasTasks = Checklist.progress(text) != nil
-        committed = text
+        let tasks = Checklist.progress(text)
+        hasTasks = tasks != nil
+        // Show legacy lists in order without marking a note as edited on open.
+        committed = tasks?.needsOrdering == true ? Checklist.ordered(text)?.text ?? text : text
         self.changed = changed
 
         let storage = NSTextStorage()
@@ -89,7 +93,7 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         textContainerInset = NSSize(width: 18, height: 1)
         drawsBackground = false
         focusRingType = .none
-        string = text
+        string = committed
         restyleAll()
     }
 
@@ -99,6 +103,7 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
 
     func setTypography(_ typography: NoteTypography) {
         guard textStyle.typography != typography else { return }
+        checklistMotion?.finish()
         let anchor = readingPosition()
         textStyle = TextStyle(typography)
         hoveredBox = nil
@@ -138,7 +143,22 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         needsDisplay = true
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize.width != frame.width { checklistMotion?.finish() }
+        super.setFrameSize(newSize)
+    }
+
+    override var shouldDrawInsertionPoint: Bool { checklistMotion == nil && super.shouldDrawInsertionPoint }
+
     override func draw(_ dirtyRect: NSRect) {
+        if let checklistMotion {
+            checklistMotion.draw(dirtyRect, accent: accent, paint: drawContent)
+        } else {
+            drawContent(dirtyRect)
+        }
+    }
+
+    private func drawContent(_ dirtyRect: NSRect) {
         // NSTextView clips to the text container. Restore the original dirty
         // region so the checkbox halo can extend into the left margin.
         NSGraphicsContext.saveGraphicsState()
@@ -163,6 +183,7 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         guard editedMask.contains(.editedCharacters) else { return }
         // This storage is owned exclusively by the main-thread editor.
         MainActor.assumeIsolated {
+            checklistMotion?.finish()
             if !styling { changedRange = changedRange.map { NSUnionRange($0, editedRange) } ?? editedRange }
         }
     }
@@ -176,18 +197,41 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
     func commitText() {
         guard !hasMarkedText(), !styling else { return }
         updateStyle()
-        guard !committed.utf8.elementsEqual(string.utf8) else { return }
+        guard !committed.utf8.elementsEqual(string.utf8) else {
+            // A cancelled IME candidate can leave the text unchanged after
+            // the previous delay expired during composition.
+            if pendingChecklistOrder != nil { scheduleChecklistOrder(true) }
+            return
+        }
         committed = string
         let tasks = Checklist.progress(committed)
         let hadTasks = hasTasks
         hasTasks = tasks != nil
         if hadTasks || hasTasks {
+            scheduleChecklistOrder(tasks?.needsOrdering == true)
             hoveredBox = nil
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
             onChecklistChange?(tasks?.completed ?? 0, tasks?.total ?? 0)
         }
         changed(committed)
+    }
+
+    private func scheduleChecklistOrder(_ needed: Bool) {
+        pendingChecklistOrder?.cancel()
+        pendingChecklistOrder = nil
+        guard needed, undoManager?.isUndoing != true, undoManager?.isRedoing != true else { return }
+        let work = DispatchWorkItem { [weak self] in self?.finishChecklistInput() }
+        pendingChecklistOrder = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+
+    func finishChecklistInput() {
+        guard let pendingChecklistOrder, isEditable, !hasMarkedText(),
+              undoManager?.isUndoing != true, undoManager?.isRedoing != true else { return }
+        pendingChecklistOrder.cancel()
+        self.pendingChecklistOrder = nil
+        orderChecklist()
     }
 
     private func attributes(title: Bool) -> [NSAttributedString.Key: Any] {
@@ -372,6 +416,7 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        checklistMotion?.finish()
         let point = convert(event.locationInWindow, from: nil)
         if let hit = checkbox(at: point) {
             window?.makeFirstResponder(self)

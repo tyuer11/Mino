@@ -2,28 +2,51 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-    <key>CFBundleExecutable</key><string>Mino</string>
-    <key>CFBundleIdentifier</key><string>app.mino.stickynotes</string>
-    <key>CFBundleIconFile</key><string>Mino</string>
-    <key>CFBundleName</key><string>Mino</string>
-    <key>CFBundleDisplayName</key><string>Mino</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.3.0</string>
-    <key>CFBundleVersion</key><string>21</string>
-    <key>SUFeedURL</key><string>https://github.com/tyuer11/Mino/releases/latest/download/appcast.xml</string>
-    <key>SUPublicEDKey</key><string>L6ARnjRQyLezJZPJsVTGOT6/5bxf7O+oZlL8cJALbcw=</string>
-    <key>SUEnableAutomaticChecks</key><true/>
-    <key>SUScheduledCheckInterval</key><integer>21600</integer>
-    <key>SUAllowsAutomaticUpdates</key><false/>
-    <key>SUVerifyUpdateBeforeExtraction</key><true/>
-    <key>SURequireSignedFeed</key><true/>
-    <key>SURequireFeedBundleIdentifier</key><true/>
-    <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
-    <key>LSUIElement</key><true/>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSHumanReadableCopyright</key><string>Mino · macOS 桌面便签</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Mino</string>
+	<key>CFBundleExecutable</key>
+	<string>Mino</string>
+	<key>CFBundleIconFile</key>
+	<string>Mino</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.mino.stickynotes</string>
+	<key>CFBundleName</key>
+	<string>Mino</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.3.1</string>
+	<key>CFBundleVersion</key>
+	<string>22</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Mino · macOS 桌面便签</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/tyuer11/Mino/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>L6ARnjRQyLezJZPJsVTGOT6/5bxf7O+oZlL8cJALbcw=</string>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>21600</integer>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

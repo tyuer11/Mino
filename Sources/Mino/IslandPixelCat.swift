@@ -32,8 +32,14 @@ extension IslandCat {
         c.translateBy(x: rect.midX - 11 * unit, y: rect.midY - (7 + CGFloat(hop)) * unit)
         c.scaleBy(x: unit, y: unit)
         func tile(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ color: CGColor) {
+            // Snap shared edges together. At fractional scales an unaligned
+            // fill can cover the next cell and erase a one-cell gap.
+            let box = c.convertToDeviceSpace(CGRect(x: x, y: y, width: w, height: h))
+            let left = box.minX.rounded(), top = box.minY.rounded()
+            let pixels = CGRect(x: left, y: top, width: box.maxX.rounded() - left,
+                                height: box.maxY.rounded() - top)
             c.setFillColor(color)
-            c.fill(CGRect(x: x, y: y, width: w, height: h))
+            c.fill(c.convertToUserSpace(pixels))
         }
 
         // In the air the tail streams out behind the body before curling
@@ -117,9 +123,10 @@ extension IslandCat {
             tile(0, 8, 2, 1, ink)
             tile(1, 9, 2, 1, fur)
         } else {
-            tile(6, 8, 1, 1, ink)
-            tile(5, 7, 1, 1, ink)
-            tile(7, 7, 1, 1, ink)
+            // Leave row 7 white between the eyes and smile, even when glancing.
+            tile(5, 8, 1, 1, ink)
+            tile(6, 9, 1, 1, ink)
+            tile(7, 8, 1, 1, ink)
             tile(2, 8, 2, 1, pink)
             tile(9, 8, 2, 1, pink)
         }

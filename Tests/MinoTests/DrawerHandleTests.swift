@@ -285,8 +285,31 @@ private func checkCrossing(over view: IslandReadout, handle: NSWindow, wing: CGF
     throw HandleError("No crossing in simulation")
 }
 
+private func testPixelCatFace() throws {
+    for height in [17, 21] {
+        let unit = CGFloat(height) / 14
+        let width = Int(ceil(22 * unit))
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        let rect = CGRect(x: 0, y: 0, width: 22 * unit, height: CGFloat(height))
+        IslandCat(time: 0, attentive: true).drawPixel(in: ctx, rect: rect)
+        // When glancing, the right eye sits directly over the corner of the smile.
+        let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        func green(_ row: Int) -> UInt8 {
+            let y = Int((CGFloat(row) + 0.5) * unit)
+            return pixels[(y * width + Int(7.5 * unit)) * 4 + 1]
+        }
+        guard green(6) < 80, green(7) > 245, green(8) < 80 else {
+            throw HandleError("Missing eye, white gap or smile on \(height)px cat")
+        }
+    }
+}
+
 @MainActor
 private func testIslandPlay() throws {
+    try testPixelCatFace()
     for (width, height, camera) in [(311, 35, true), (260, 30, false), (192, 22, false)] {
         let wing = DrawerPlacement.islandWingWidth
         let bounds = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))

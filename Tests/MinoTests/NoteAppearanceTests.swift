@@ -175,5 +175,24 @@ private func testReadingPosition(_ actions: NoteActions) throws {
         window.contentView?.layoutSubtreeIfNeeded()
         guard position == firstCharacter() else { throw NoteAppearanceFailure("Lost visible line when resizing type") }
     }
+
+    // Use the always-visible style so the system fade cannot hide the sample.
+    guard let scroll = editor.enclosingScrollView else { throw NoteAppearanceFailure("Missing scroll view") }
+    scroll.scrollerStyle = .legacy
+    window.contentView?.layoutSubtreeIfNeeded()
+    guard let scroller = scroll.verticalScroller else { throw NoteAppearanceFailure("Missing vertical scroller") }
+    let knob = scroller.rect(for: .knob)
+    guard !knob.isEmpty, let bitmap = scroller.bitmapImageRepForCachingDisplay(in: knob) else {
+        throw NoteAppearanceFailure("Missing scroll thumb")
+    }
+    scroller.cacheDisplay(in: knob, to: bitmap)
+    let ink = (0..<bitmap.pixelsWide).filter {
+        (bitmap.colorAt(x: $0, y: bitmap.pixelsHigh / 2)?.alphaComponent ?? 0) > 0.1
+    }
+    let width = CGFloat(ink.count) * knob.width / CGFloat(bitmap.pixelsWide)
+    let edge = scroller.convert(NSPoint(x: knob.maxX - 1, y: knob.midY), to: nil)
+    guard (2...5).contains(width), knob.width > width + 2, scroller.testPart(edge) == .knob else {
+        throw NoteAppearanceFailure("Scroll thumb too thick or native drag target lost")
+    }
 }
 #endif

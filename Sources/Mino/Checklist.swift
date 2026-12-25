@@ -13,18 +13,32 @@ enum Checklist {
         return c == 0x2611
     }
 
-    static func progress(_ text: String) -> (completed: Int, total: Int)? {
+    struct Progress {
+        var completed = 0
+        var total = 0
+        var needsOrdering = false
+    }
+
+    static func progress(_ text: String) -> Progress? {
         guard text.contains("☐") || text.contains("☑") else { return nil }
         let source = text as NSString
-        var i = 0, total = 0, completed = 0
+        var i = 0, progress = Progress(), seenChecked = false
         while i < source.length {
-            if let done = state(in: source, at: i) {
-                total += 1
-                if done { completed += 1 }
+            let line = Line(source, at: i)
+            if let done = line.done {
+                progress.total += 1
+                if done {
+                    progress.completed += 1
+                    seenChecked = true
+                } else if seenChecked && !progress.needsOrdering && !line.isEmpty(source) {
+                    progress.needsOrdering = true
+                }
+            } else {
+                seenChecked = false
             }
-            i = NSMaxRange(source.lineRange(for: NSRange(location: i, length: 0)))
+            i = line.next
         }
-        return total == 0 ? nil : (completed, total)
+        return progress.total == 0 ? nil : progress
     }
 
     struct Line {
@@ -42,9 +56,9 @@ enum Checklist {
             done = Checklist.state(in: source, at: a)
         }
 
-        func body(_ source: NSString) -> String {
+        func isEmpty(_ source: NSString) -> Bool {
             let offset = start + (done == nil ? 0 : 2)
-            return source.substring(with: NSRange(location: offset, length: end - offset))
+            return source.substring(with: NSRange(location: offset, length: end - offset)).allSatisfy(\.isWhitespace)
         }
 
         // Only interpreted on an explicit conversion. Ordinary typing and
@@ -92,8 +106,99 @@ enum Checklist {
         }
         return result
     }
+
+    /// Adjacent rows that travel together share one range. Source positions
+    /// identify them even when two tasks have identical text.
+    struct Block {
+        let source: Int
+        var destination: NSRange
+        let completed: Bool
+    }
+
+    struct Ordering {
+        let text: String
+        let range: NSRange
+        let selection: NSRange
+        let moves: [[Block]]
+    }
+
+    /// Keep each run of tasks independent. A new, still-empty input row can
+    /// stay where Return put it until there is something to move.
+    static func ordered(_ text: String, selection: NSRange = NSRange()) -> Ordering? {
+        guard text.contains("☑"), text.contains("☐") else { return nil }
+        let source = text as NSString
+        var result: NSMutableString?
+        var changed: NSRange?
+        var mapped = selection
+        var moves: [[Block]] = []
+        var cursor = 0
+        while cursor < source.length {
+            let first = Line(source, at: cursor)
+            cursor = first.next
+            guard first.done == true else { continue }
+            var rows = [first]
+            while cursor < source.length {
+                let row = Line(source, at: cursor)
+                guard row.done != nil else { break }
+                rows.append(row)
+                cursor = row.next
+            }
+            // Exclude the already sorted tail from TextKit's replacement.
+            while rows.last?.done == true { rows.removeLast() }
+            let pending = rows.filter { $0.done == false }
+            guard pending.contains(where: { !$0.isEmpty(source) }) else { continue }
+            let completed = rows.filter { $0.done == true }
+
+            // Keep the separators in their original slots, even for mixed
+            // CRLF/LF or an unterminated last line. Map by row, not by title.
+            var replacement = ""
+            var start = first.start
+            var selected: NSRange?
+            var blocks: [Block] = []
+            var previousEnd: Int?
+            for (slot, row) in zip(rows, pending + completed) {
+                let length = row.end - row.start
+                let separator = slot.next - slot.end
+                if previousEnd == row.start && blocks.last?.completed == row.done {
+                    blocks[blocks.count - 1].destination.length += length + separator
+                } else {
+                    blocks.append(Block(source: row.start, destination: NSRange(location: start, length: length + separator),
+                                        completed: row.done == true))
+                }
+                previousEnd = row.next
+                replacement += source.substring(with: NSRange(location: row.start, length: length))
+                replacement += source.substring(with: NSRange(location: slot.end, length: separator))
+                if selection.length == 0 {
+                    if (row.start...row.end).contains(selection.location) {
+                        mapped.location = start + selection.location - row.start
+                    }
+                } else {
+                    let part = NSIntersectionRange(selection, NSRange(location: row.start, length: row.next - row.start))
+                    if part.length > 0 {
+                        let offset = min(length, part.location - row.start)
+                        let end = NSMaxRange(part) > row.end ? length + separator : NSMaxRange(part) - row.start
+                        let moved = NSRange(location: start + offset, length: end - offset)
+                        selected = selected.map { NSUnionRange($0, moved) } ?? moved
+                    }
+                }
+                start += length + separator
+            }
+            moves.append(blocks)
+            let span = NSRange(location: first.start, length: start - first.start)
+            if let selected {
+                let lower = mapped.location < first.start ? mapped.location : selected.location
+                let upper = NSMaxRange(mapped) > start ? NSMaxRange(mapped) : NSMaxRange(selected)
+                mapped = NSRange(location: lower, length: upper - lower)
+            }
+            if result == nil { result = NSMutableString(string: text) }
+            result?.replaceCharacters(in: span, with: replacement)
+            changed = changed.map { NSUnionRange($0, span) } ?? span
+        }
+        guard let result, let changed else { return nil }
+        return Ordering(text: result as String, range: changed, selection: mapped, moves: moves)
+    }
 }
 
 extension Note {
-    var checklistProgress: (completed: Int, total: Int)? { Checklist.progress(text) }
+    var checklistProgress: Checklist.Progress? { Checklist.progress(text) }
 }

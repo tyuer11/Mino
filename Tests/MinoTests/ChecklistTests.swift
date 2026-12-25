@@ -52,12 +52,12 @@ func testChecklist() throws {
         let selection = (editor.string as NSString).range(of: "☑ 备份\n核对\n\n")
         editor.setSelectedRange(selection)
         editor.toggleChecklist()
-        try expectChecklist(editor.string == "☑ 备份\n☐ 核对\n\n不要修改" &&
+        try expectChecklist(editor.string == "☐ 核对\n☑ 备份\n\n不要修改" &&
                             note().checklistProgress?.completed == 1 && note().checklistProgress?.total == 2,
                             "Mixed conversion reset an existing check or crossed the selection boundary")
         editor.selectAll(nil)
         editor.toggleCompletion()
-        try expectChecklist(editor.string == "☑ 备份\n☑ 核对\n\n不要修改",
+        try expectChecklist(editor.string == "☑ 核对\n☑ 备份\n\n不要修改",
                             "Completion should leave ordinary paragraphs alone")
     }
 
@@ -129,11 +129,20 @@ func testChecklist() throws {
         editor.insertNewline(nil)
         try expectChecklist(editor.string == "☑ 会后整理📝\n", "Return on an empty item must exit the list")
         editor.toggleChecklist()
-        editor.insertText("安排回访", replacementRange: editor.selectedRange())
-        try expectChecklist(editor.string == "☑ 会后整理📝\n☐ 安排回访" && note().text == editor.string,
-                            "The last empty paragraph was not editable")
+        editor.insertText("安排", replacementRange: editor.selectedRange())
+        editor.setMarkedText("hui", selectedRange: NSRange(location: 3, length: 0), replacementRange: replaceMarked)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
+        try expectChecklist(editor.hasMarkedText() && note().text == "☑ 会后整理📝\n☐ 安排",
+                            "The pending move disturbed an IME candidate")
+        editor.insertText("回访", replacementRange: replaceMarked)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
+        try expectChecklist(editor.string == "☐ 安排回访\n☑ 会后整理📝" && note().text == editor.string &&
+                            editor.selectedRange().location == "☐ 安排回访".utf16.count,
+                            "Committed text and caret did not move above completed tasks after a pause")
         try verifySavedChecklist(note())
     }
+    try testChecklistOrder()
+    try testChecklistMotion()
     try withChecklistEditor("清单\n① 购买郁金香\n② 整理收据") { editor, note in
         guard let window = editor.window, let content = window.contentView, let manager = editor.layoutManager,
               let button = content.subviews.first(where: { $0.identifier?.rawValue == "Mino.Checklist" }) as? NSButton
@@ -142,7 +151,6 @@ func testChecklist() throws {
         editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
         button.performClick(nil)
         try expectChecklist(note().text == "清单\n☐ 购买郁金香\n☐ 整理收据", "Footer click did not convert the numbered group")
-        let position = editor.selectedRange()
         @MainActor func clickMarker(at offset: Int) throws {
             let glyph = manager.glyphIndexForCharacter(at: offset)
             let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
@@ -181,11 +189,13 @@ func testChecklist() throws {
             _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
         }
         try clickMarker(at: 3)
-        try expectChecklist(note().text == "清单\n☑ 购买郁金香\n☐ 整理收据" && editor.selectedRange() == position,
-                            "Mouse check changed caret or wrong line")
-        try expectChecklist((editor.textStorage?.attribute(.strikethroughStyle, at: 6, effectiveRange: nil) as? Int) == 1,
+        let moved = "清单\n☐ 整理收据\n".utf16.count
+        try expectChecklist(note().text == "清单\n☐ 整理收据\n☑ 购买郁金香" &&
+                            editor.selectedRange() == NSRange(location: moved - 1, length: 0),
+                            "Mouse check moved the wrong line or detached the caret from its task")
+        try expectChecklist((editor.textStorage?.attribute(.strikethroughStyle, at: moved + 2, effectiveRange: nil) as? Int) == 1,
                             "Completed row has no strikethrough")
-        try clickMarker(at: 3)
+        try clickMarker(at: moved)
         try expectChecklist(note().checklistProgress?.completed == 0, "A completed row could not be unchecked")
         editor.setSelectedRange(NSRange(location: 5, length: 0))
         editor.moveLeft(nil)
@@ -206,7 +216,109 @@ func testChecklist() throws {
         try expectChecklist(note().text.hasSuffix("☑ " + rows.last!.dropFirst(2)) && note().checklistProgress?.completed == 1,
                             "Wrong hit target after wrapping and scrolling")
     }
-    print("PASS checkbox cursor, list conversion, completion, Undo/Redo, IME, Return, Backspace and storage")
+    print("PASS checkbox cursor, list conversion, stable ordering, row motion, Undo/Redo, IME, Return, Backspace and storage")
+}
+
+@MainActor
+private func testChecklistMotion() throws {
+    let wrapped = String(repeating: "核对方案", count: 6)
+    try withChecklistEditor("☐ \(wrapped)\n☐ 回访\n☑ 记录") { editor, note in
+        guard let window = editor.window else { throw ChecklistFailure("Missing note window") }
+        window.orderFront(nil) // Transparent, without taking keyboard focus.
+        window.contentView?.layoutSubtreeIfNeeded()
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let line = Checklist.Line(editor.string as NSString, at: 0)
+        editor.setCompletion([line])
+        try expectChecklist(note().text == "☐ 回访\n☑ \(wrapped)\n☑ 记录", "Animation delayed the actual edit")
+        if reduced {
+            try expectChecklist(editor.checklistMotion == nil, "Reduce Motion was ignored")
+        } else {
+            guard let motion = editor.checklistMotion,
+                  let checked = motion.slices.first(where: \.foreground),
+                  let other = motion.slices.first(where: { !$0.foreground }) else {
+                throw ChecklistFailure("Missing completion animation")
+            }
+            try expectChecklist(checked.offset == -other.frame.height && other.offset == checked.frame.height &&
+                                checked.frame.height > other.frame.height, "Wrapped rows must move by their actual heights")
+        }
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        editor.insertNewline(nil)
+        try expectChecklist(editor.checklistMotion == nil, "Typing did not interrupt the previous move")
+        editor.insertText("新任务", replacementRange: editor.selectedRange())
+        editor.finishChecklistInput()
+        try expectChecklist(note().text == "☐ 回访\n☐ 新任务\n☑ \(wrapped)\n☑ 记录", "New item not committed immediately")
+        if !reduced {
+            guard let new = editor.checklistMotion?.slices.first(where: \.foreground) else {
+                throw ChecklistFailure("Missing new-item animation")
+            }
+            let middle = new.position(at: 0.5, in: editor.visibleRect)
+            try expectChecklist(new.frame.minY < middle.minY && middle.minY < new.frame.minY + new.offset,
+                                "New task should slide up from its previous position")
+            let deadline = Date(timeIntervalSinceNow: 1.5)
+            while editor.checklistMotion != nil && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+            try expectChecklist(editor.checklistMotion == nil && editor.string == note().text,
+                                "Animation did not return control to the live editor")
+        }
+    }
+}
+
+@MainActor
+private func testChecklistOrder() throws {
+    let legacy = "标题\r\n☐ 重复\r\n☑ 完成一\n☐ 重复\r\n☑ 完成二\n☐ 排期👩🏽‍💻\n\n说明\n☑ 旧\n☐ 新"
+    let sorted = "标题\r\n☐ 重复\r\n☐ 重复\n☐ 排期👩🏽‍💻\r\n☑ 完成一\n☑ 完成二\n\n说明\n☐ 新\n☑ 旧"
+    try withChecklistEditor(legacy) { editor, note in
+        editor.commitText()
+        try expectChecklist(editor.string.utf8.elementsEqual(sorted.utf8) && note().text == legacy,
+                            "Opening a note must order each list independently without writing back")
+        guard let undo = editor.undoManager else { throw ChecklistFailure("No undo manager") }
+        undo.removeAllActions()
+        let caret = "标题\r\n☐ 重复\r\n☐ 重".utf16.count
+        editor.setSelectedRange(NSRange(location: caret, length: 0))
+        editor.toggleCompletion()
+        let checked = "标题\r\n☐ 重复\r\n☐ 排期👩🏽‍💻\n☑ 重复\r\n☑ 完成一\n☑ 完成二\n\n说明\n☐ 新\n☑ 旧"
+        try expectChecklist(note().text.utf8.elementsEqual(checked.utf8) &&
+                            editor.selectedRange().location == "标题\r\n☐ 重复\r\n☐ 排期👩🏽‍💻\n☑ 重".utf16.count,
+                            "Completing a duplicate lost its identity, caret, or line endings")
+        undo.undo()
+        try expectChecklist(note().text == sorted, "A single Undo must undo the move and the check")
+        undo.redo()
+        try expectChecklist(note().text == checked, "Redo must restore the moved task")
+        let reopen = (editor.string as NSString).range(of: "完成二")
+        editor.setSelectedRange(reopen)
+        editor.toggleCompletion()
+        try expectChecklist(editor.string.hasPrefix("标题\r\n☐ 重复\r\n☐ 排期👩🏽‍💻\n☐ 完成二\r\n☑ 重复") &&
+                            editor.selectedRange() == (editor.string as NSString).range(of: "完成二"),
+                            "Reopened task or selection did not return to the pending group")
+    }
+
+    try withChecklistEditor("☐ 一\n☐ 二\n☐ 三\n☑ 四") { editor, note in
+        editor.setSelectedRange((editor.string as NSString).range(of: "☐ 一\n☐ 二\n"))
+        editor.toggleCompletion()
+        try expectChecklist(note().text == "☐ 三\n☑ 一\n☑ 二\n☑ 四" &&
+                            editor.selectedRange() == (editor.string as NSString).range(of: "☑ 一\n☑ 二\n"),
+                            "Multi-row selection changed when the tasks moved")
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        editor.insertNewline(nil)
+        editor.insertText("新任务✍️", replacementRange: editor.selectedRange())
+        editor.insertNewline(nil)
+        try expectChecklist(note().text == "☐ 三\n☐ 新任务✍️\n☐ \n☑ 一\n☑ 二\n☑ 四" &&
+                            editor.selectedRange().location == "☐ 三\n☐ 新任务✍️\n☐ ".utf16.count,
+                            "Return should move the new item and keep the next input row with it")
+        editor.insertNewline(nil)
+        try expectChecklist(note().text == "☐ 三\n☐ 新任务✍️\n☑ 一\n☑ 二\n☑ 四\n" &&
+                            editor.selectedRange().location == editor.string.utf16.count,
+                            "Exiting a list split off its completed rows")
+    }
+
+    try withChecklistEditor("☑ 已完成") { editor, note in
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        editor.insertNewline(nil)
+        editor.insertText("明天", replacementRange: editor.selectedRange())
+        try expectChecklist((editor.window as? NoteWindow)?.prepareToLeave() == true &&
+                            note().text == "☐ 明天\n☑ 已完成", "Leaving the note forgot the pending move")
+    }
 }
 
 private func verifySavedChecklist(_ note: Note) throws {
@@ -230,7 +342,7 @@ private func verifySavedChecklist(_ note: Note) throws {
     }
     try expectChecklist(result.text.utf8.elementsEqual(note.text.utf8) && result.modified == note.modified,
                         "Close and restore changed task text or timestamp")
-    try expectChecklist(result.title == "会后整理📝" && result.summary == "安排回访" &&
+    try expectChecklist(result.title == "安排回访" && result.summary == "会后整理📝" &&
                         result.checklistProgress?.completed == 1 && result.checklistProgress?.total == 2,
                         "Derived task metadata did not survive reopening")
 }

@@ -80,6 +80,7 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
         stamp.setAccessibilityElement(false)
 
         scroll.wantsLayer = true
+        scroll.verticalScroller = NoteScroller()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
@@ -193,6 +194,7 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
     func prepareToLeave() -> Bool {
         guard !isComposing else { return false }
         editor.commitText()
+        editor.finishChecklistInput()
         return true
     }
 
@@ -363,6 +365,7 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
         actions.moved()
     }
     func windowDidBecomeKey(_ notification: Notification) { actions.focused() }
+    func windowDidResignKey(_ notification: Notification) { editor.finishChecklistInput() }
     func windowShouldClose(_ sender: NSWindow) -> Bool { actions.close(); return false }
     override func performClose(_ sender: Any?) { actions.close() }
     override func cancelOperation(_ sender: Any?) {}
@@ -398,6 +401,25 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
             }
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// Keep AppKit's hit target, dragging, hover expansion and overlay fade.
+/// Only the ink is narrower, including when macOS always shows scroll bars.
+@MainActor
+private final class NoteScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+
+    override func drawKnob() {
+        let knob = rect(for: .knob)
+        guard !knob.isEmpty else { return }
+        let width = min(4, knob.width / 2)
+        let bar = knob.insetBy(dx: (knob.width - width) / 2, dy: 0)
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        NSColor.labelColor.withAlphaComponent(contrast ? 0.68 : 0.34).setFill()
+        NSBezierPath(roundedRect: bar, xRadius: width / 2, yRadius: width / 2).fill()
     }
 }
 

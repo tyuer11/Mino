@@ -6,9 +6,42 @@ extension NoteEditor {
         var value: String
     }
 
+    // Merge the edit and the move into one TextKit replacement, so Undo
+    // restores both the checkbox and its position in a single step.
+    private func editChecklist(_ range: NSRange, value: String, selection: NSRange, name: String, completing: Bool = false) {
+        let proposed = (string as NSString).replacingCharacters(in: range, with: value)
+        if let ordered = Checklist.ordered(proposed, selection: selection) {
+            let inserted = NSRange(location: range.location, length: value.utf16.count)
+            let span = NSUnionRange(inserted, ordered.range)
+            let old = NSRange(location: span.location, length: span.length - inserted.length + range.length)
+            replaceChecklist(old, value: (ordered.text as NSString).substring(with: span),
+                             selection: ordered.selection, name: name)
+            animateChecklist(ordered.moves, completing: completing)
+        } else {
+            replaceChecklist(range, value: value, selection: selection, name: name)
+        }
+    }
+
+    private func replaceChecklist(_ range: NSRange, value: String, selection: NSRange, name: String) {
+        breakUndoCoalescing()
+        insertText(value, replacementRange: range)
+        breakUndoCoalescing()
+        undoManager?.setActionName(name)
+        if NSMaxRange(selection) <= string.utf16.count { setSelectedRange(selection) }
+    }
+
+    func orderChecklist() {
+        let selection = selectedRange()
+        guard let ordered = Checklist.ordered(string, selection: selection) else { return }
+        replaceChecklist(ordered.range, value: (ordered.text as NSString).substring(with: ordered.range),
+                         selection: ordered.selection, name: "整理待办")
+        if selection != ordered.selection { scrollRangeToVisible(ordered.selection) }
+        animateChecklist(ordered.moves, completing: false)
+    }
+
     /// Replace the affected paragraphs as one native, undoable edit. Apply
     /// prefix deltas to the selection so the caret stays next to the same text.
-    private func replacePrefixes(_ edits: [PrefixEdit], name: String) {
+    private func replacePrefixes(_ edits: [PrefixEdit], name: String, completing: Bool = false) {
         guard let first = edits.first, let last = edits.last else { return }
         let old = selectedRange()
         func mapped(_ index: Int) -> Int {
@@ -35,15 +68,10 @@ extension NoteEditor {
             pieces.append(edit.value)
             cursor = NSMaxRange(edit.range)
         }
-        let replacement = pieces.joined()
-        breakUndoCoalescing()
-        insertText(replacement, replacementRange: span)
-        breakUndoCoalescing()
-        undoManager?.setActionName(name)
         let start = old.length == 0 ? mapped(old.location) : (old.location == span.location ? span.location : mapped(old.location))
         let end = mapped(NSMaxRange(old))
-        guard start <= end, end <= string.utf16.count else { return }
-        setSelectedRange(NSRange(location: start, length: end - start))
+        editChecklist(span, value: pieces.joined(), selection: NSRange(location: start, length: end - start),
+                      name: name, completing: completing)
     }
 
     @objc func toggleChecklist() {
@@ -66,6 +94,7 @@ extension NoteEditor {
         guard isEditable, !hasMarkedText() else { return }
         let items = Checklist.lines(string as NSString, selection: selectedRange()).filter { $0.done != nil }
         setCompletion(items)
+        scrollRangeToVisible(selectedRange())
     }
 
     func setCompletion(_ items: [Checklist.Line]) {
@@ -75,7 +104,7 @@ extension NoteEditor {
             PrefixEdit(range: NSRange(location: line.start, length: 1), value: complete ? "☑" : "☐")
         }
         let offset = enclosingScrollView?.contentView.bounds.origin
-        replacePrefixes(edits, name: complete ? "完成待办" : "重新打开待办")
+        replacePrefixes(edits, name: complete ? "完成待办" : "重新打开待办", completing: complete)
         if let offset, let scroll = enclosingScrollView {
             scroll.contentView.scroll(to: offset)
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -88,12 +117,29 @@ extension NoteEditor {
         let selection = selectedRange()
         let line = Checklist.Line(source, at: selection.location)
         guard line.done != nil, NSMaxRange(selection) <= line.end else { return false }
-        if line.body(source).allSatisfy({ $0.isWhitespace }) {
-            insertText("", replacementRange: NSRange(location: line.start, length: line.end - line.start))
+        if line.isEmpty(source) {
+            // A second Return exits the whole list. Keep the completed tail
+            // attached to its tasks instead of stranding it below a blank line.
+            var last = line
+            while last.next < source.length {
+                let next = Checklist.Line(source, at: last.next)
+                guard next.done == true else { break }
+                last = next
+            }
+            var tail = ""
+            if last.end > line.end {
+                tail = source.substring(with: NSRange(location: line.next, length: last.end - line.next))
+                tail += source.substring(with: NSRange(location: line.end, length: line.next - line.end))
+            }
+            let span = NSRange(location: line.start, length: last.end - line.start)
+            replaceChecklist(span, value: tail, selection: NSRange(location: line.start + tail.utf16.count, length: 0),
+                             name: "结束待办列表")
         } else {
             let start = max(line.start + 2, selection.location)
             let replace = NSRange(location: start, length: max(0, NSMaxRange(selection) - start))
-            insertText("\n" + Checklist.pending, replacementRange: replace)
+            let value = "\n" + Checklist.pending
+            editChecklist(replace, value: value, selection: NSRange(location: start + value.utf16.count, length: 0),
+                          name: "添加待办")
         }
         scrollRangeToVisible(selectedRange())
         return true
