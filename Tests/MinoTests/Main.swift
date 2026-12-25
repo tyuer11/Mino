@@ -374,7 +374,12 @@ enum MinoTests {
         drawer.collapse()
         wait(0.06)
         drawer.showSearch()
+        // The no-display-link fallback itself can take 0.37 + 0.07 seconds.
+        // Keep the original stale-close check, allowing a delayed run-loop tick.
         wait(0.44)
+        let searchDeadline = Date().addingTimeInterval(0.4)
+        while Date() < searchDeadline && panel.isVisible &&
+              (panel.alphaValue != 1 || !(panel.firstResponder is NSTextView)) { wait(0.01) }
         try check(panel.isVisible && panel.alphaValue == 1 && panel.firstResponder is NSTextView, "Re-opened search disappeared")
         drawer.hide()
         drawer.update(notes: records, placement: .edge(left: true), hover: false)

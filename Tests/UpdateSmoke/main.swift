@@ -14,6 +14,7 @@ final class Probe: NSObject, NSApplicationDelegate, SPUUserDriver {
     }
 
     private let updates = UpdateController()
+    private var manualOffer = false
     private lazy var updater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
                                           userDriver: self, delegate: nil)
 
@@ -55,12 +56,17 @@ final class Probe: NSObject, NSApplicationDelegate, SPUUserDriver {
 
     private func checkPresentation() {
         guard updates.canCheck else { finish("Update button disabled after reminder") }
+        // Only accept the new offer from the manual check. A progress window
+        // can already be visible while the second request is still in flight.
+        updates.onAvailabilityChanged = { [weak self] available in
+            self?.manualOffer = available && self?.updates.availableVersion == "1.0.1"
+        }
         updates.checkForUpdates()
         waitForOffer()
     }
 
     private func waitForOffer() {
-        if updates.canCheck && NSApp.windows.contains(where: { window in
+        if manualOffer && updates.canCheck && NSApp.windows.contains(where: { window in
             guard window.isVisible, let controller = window.windowController else { return false }
             return Bundle(for: type(of: controller)) == Bundle(for: SPUUpdater.self)
         }) {
