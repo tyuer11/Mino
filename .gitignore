@@ -1,0 +1,36 @@
+# SwiftPM builds and the locally signed app
+.build/
+.swiftpm/
+/build/
+/Mino.app/
+*.dSYM/
+*.dSYM.zip
+
+# Xcode local state, test reports and profiling
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.xcarchive/
+*.trace/
+*.profraw
+*.profdata
+
+# Local previews and exports. Keep the PRD's linked resources.
+/output/*
+!/output/prd-assets/
+!/output/pdf/
+
+# Local notes, SQLite sidecars and diagnostic files
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+Session.lock
+*.log
+
+# macOS and editor files
+.DS_Store
+._*
+*.swp
+*~
