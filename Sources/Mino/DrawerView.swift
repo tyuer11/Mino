@@ -452,7 +452,7 @@ private struct DrawerSummary: View, Equatable {
 
     private var excerpts: (title: String, detail: String) {
         if note.isDraft { return ("空白便签", "写入后自动保存") }
-        let text = note.text as NSString
+        let text = note.content.plainText as NSString
         func excerpt(startingAt start: Int) -> (String, Int) {
             guard start < text.length else { return ("", text.length) }
             let span = NSRange(location: start, length: text.length - start)

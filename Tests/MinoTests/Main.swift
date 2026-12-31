@@ -22,6 +22,7 @@ enum MinoTests {
             try runPreferencesTests()
             testUpdateReminders()
             try testChecklist()
+            try testImagePaste()
             try testNoteAppearance()
             try testPaperRelease()
             try testWorkspace()

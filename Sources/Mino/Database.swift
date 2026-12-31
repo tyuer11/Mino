@@ -15,13 +15,14 @@ enum DatabaseError: LocalizedError {
     }
 }
 
-/// SQLite transactions keep visibility, position and text in sync on disk.
-/// Text lives in its own column. Moving a window never rewrites the body.
+/// Moving a window never rewrites the body. Editing the text around an image
+/// changes its UTF-16 position without rewriting its (potentially large) bytes.
 final class Database {
     let file: URL
     let isNew: Bool
     private var handle: OpaquePointer?
     private var saved: [UUID: Note] = [:]
+    private var hasImageTables = false
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -43,6 +44,7 @@ final class Database {
         guard sqlite3_open_v2(file.path, &handle, flags, nil) == SQLITE_OK else { throw failure }
         sqlite3_busy_timeout(handle, 500)
         try execute("PRAGMA synchronous = FULL")
+        try execute("PRAGMA foreign_keys = ON")
         if isNew {
             do {
                 try execute("""
@@ -57,13 +59,19 @@ final class Database {
             }
         }
         try statement("PRAGMA user_version") { s in
-            guard sqlite3_step(s) == SQLITE_ROW, sqlite3_column_int(s, 0) == 1 else { throw DatabaseError.incompatible }
+            guard sqlite3_step(s) == SQLITE_ROW else { throw failure }
+            switch sqlite3_column_int(s, 0) {
+            case 1: break
+            case 2: hasImageTables = true
+            default: throw DatabaseError.incompatible
+            }
         }
         try statement("PRAGMA quick_check(1)") { s in
             guard sqlite3_step(s) == SQLITE_ROW, let result = sqlite3_column_text(s, 0),
                   String(cString: result) == "ok" else { throw DatabaseError.damaged }
         }
         try readNotes()
+        if hasImageTables { try readImages() }
     }
 
     deinit { sqlite3_close(handle) }
@@ -106,6 +114,36 @@ final class Database {
         }
     }
 
+    private func readImages() throws {
+        try statement("""
+            SELECT note_id, slot, position, data FROM images
+            LEFT JOIN image_positions USING (note_id, slot) ORDER BY note_id, slot
+            """) { s in
+            while true {
+                let result = sqlite3_step(s)
+                if result == SQLITE_DONE { return }
+                guard result == SQLITE_ROW else { throw failure }
+                guard let key = sqlite3_column_text(s, 0), let id = UUID(uuidString: String(cString: key)),
+                      saved[id]?.images.count == Int(sqlite3_column_int64(s, 1)),
+                      sqlite3_column_type(s, 2) == SQLITE_INTEGER, sqlite3_column_type(s, 3) == SQLITE_BLOB,
+                      let bytes = sqlite3_column_blob(s, 3) else { throw DatabaseError.damaged }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(s, 3)))
+                saved[id]?.images.append(NoteImage(offset: Int(sqlite3_column_int64(s, 2)), data: data))
+            }
+        }
+        for note in saved.values where !note.images.isEmpty { try validateImages(in: note) }
+    }
+
+    private func validateImages(in note: Note) throws {
+        let text = note.text as NSString
+        var previous = -1
+        for image in note.images {
+            guard image.offset > previous, image.offset < text.length,
+                  text.character(at: image.offset) == 0xFFFC, !image.data.isEmpty else { throw DatabaseError.damaged }
+            previous = image.offset
+        }
+    }
+
     private func bind(_ data: Data, to stmt: OpaquePointer, at index: Int32) throws {
         let result = data.withUnsafeBytes { bytes in
             data.isEmpty ? sqlite3_bind_zeroblob(stmt, index, 0)
@@ -120,8 +158,25 @@ final class Database {
         let removed = saved.keys.filter { next[$0] == nil }
         let changed = next.values.filter { saved[$0.id] != $0 }
         if removed.isEmpty && changed.isEmpty { return }
+        // Keep v1 readable by older builds until the first successful image
+        // save. From then on they must not edit the text without its images.
+        let upgrade = !hasImageTables && changed.contains { !$0.images.isEmpty }
         try execute("BEGIN IMMEDIATE")
         do {
+            if upgrade {
+                try execute("""
+                    CREATE TABLE images (
+                        note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                        slot INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (note_id, slot)
+                    );
+                    CREATE TABLE image_positions (
+                        note_id TEXT NOT NULL, slot INTEGER NOT NULL, position INTEGER NOT NULL,
+                        PRIMARY KEY (note_id, slot),
+                        FOREIGN KEY (note_id, slot) REFERENCES images(note_id, slot) ON DELETE CASCADE
+                    );
+                    PRAGMA user_version = 2;
+                    """)
+            }
             for id in removed {
                 try statement("DELETE FROM notes WHERE id = ?") { s in
                     try setID(id, on: s)
@@ -131,6 +186,7 @@ final class Database {
             for var note in changed {
                 let body = note.text
                 let replaceBody = saved[note.id]?.text.utf8.elementsEqual(body.utf8) != true
+                if !note.images.isEmpty { try validateImages(in: note) }
                 note.text = ""
                 let sql = replaceBody
                     ? "INSERT INTO notes (id,meta,body) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET meta=excluded.meta, body=excluded.body"
@@ -141,12 +197,42 @@ final class Database {
                     if replaceBody { try bind(Data(body.utf8), to: s, at: 3) }
                     guard sqlite3_step(s) == SQLITE_DONE, sqlite3_changes(handle) == 1 else { throw failure }
                 }
+                try saveImages(note.images, for: note.id)
             }
             try execute("COMMIT")
+            if upgrade { hasImageTables = true }
             saved = next
         } catch {
             try? execute("ROLLBACK")
             throw error
+        }
+    }
+
+    private func saveImages(_ images: [NoteImage], for id: UUID) throws {
+        let old = saved[id]?.images ?? []
+        func write(_ sql: String, slot: Int, bindValue: (OpaquePointer) throws -> Void) throws {
+            try statement(sql) { s in
+                try setID(id, on: s)
+                guard sqlite3_bind_int64(s, 2, Int64(slot)) == SQLITE_OK else { throw failure }
+                try bindValue(s)
+                guard sqlite3_step(s) == SQLITE_DONE else { throw failure }
+            }
+        }
+        if old.count > images.count {
+            try write("DELETE FROM images WHERE note_id = ? AND slot >= ?", slot: images.count) { _ in }
+        }
+        for (slot, image) in images.enumerated() {
+            let previous = slot < old.count ? old[slot] : nil
+            if previous?.data != image.data {
+                try write("INSERT INTO images VALUES (?,?,?) ON CONFLICT DO UPDATE SET data=excluded.data", slot: slot) { s in
+                    try bind(image.data, to: s, at: 3)
+                }
+            }
+            if previous?.offset != image.offset {
+                try write("INSERT OR REPLACE INTO image_positions VALUES (?,?,?)", slot: slot) { s in
+                    guard sqlite3_bind_int64(s, 3, Int64(image.offset)) == SQLITE_OK else { throw failure }
+                }
+            }
         }
     }
 

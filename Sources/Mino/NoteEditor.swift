@@ -1,11 +1,11 @@
 import AppKit
 
-/// A single, plain-text buffer for both the heading and the body. Formatting
-/// changes only attributes, never the string, selected ranges or undo stack.
+/// A single buffer for heading, body and inline images. Formatting changes
+/// only presentation, never the content, selected ranges or undo stack.
 @MainActor
-final class NoteEditor: NSTextView, NSTextStorageDelegate {
-    private var committed: String
-    private let changed: (String) -> Void
+final class NoteEditor: NSTextView, NSTextStorageDelegate, NSLayoutManagerDelegate {
+    private var committed: NoteContent
+    private let changed: (NoteContent) -> Void
     private var colors = MinoColors(dark: false)
     private var accent: NSColor = .controlAccentColor
     var onChecklistChange: ((Int, Int) -> Void)?
@@ -24,6 +24,13 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
     private var changedRange: NSRange?
     private var previousLength = 0
     private var previousHeadingEnd = 0
+    private var hasPhotoGroups = false
+    private var photoPreview: NSPopover?
+    var photoHeightLimit = CGFloat.greatestFiniteMagnitude {
+        didSet {
+            if oldValue != photoHeightLimit { arrangePhotos() }
+        }
+    }
     private var textStyle: TextStyle
 
     // Cache the fonts and paragraph styles per preference change, including
@@ -51,12 +58,16 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         }
     }
 
-    init(text: String, typography: NoteTypography = NoteTypography(), changed: @escaping (String) -> Void) {
+    init(content: NoteContent, typography: NoteTypography = NoteTypography(), changed: @escaping (NoteContent) -> Void) {
         textStyle = TextStyle(typography)
-        let tasks = Checklist.progress(text)
+        let tasks = Checklist.progress(content.text)
         hasTasks = tasks != nil
+        let initial = content.attributedText()
         // Show legacy lists in order without marking a note as edited on open.
-        committed = tasks?.needsOrdering == true ? Checklist.ordered(text)?.text ?? text : text
+        if tasks?.needsOrdering == true {
+            _ = Checklist.ordered(content.text, attributed: initial)
+        }
+        committed = NoteContent(initial)
         self.changed = changed
 
         let storage = NSTextStorage()
@@ -71,7 +82,8 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         storage.delegate = self
         identifier = .init("Mino.NoteEditor")
         setAccessibilityLabel("编辑便签")
-        setAccessibilityHelp("按 ⌘⇧L 将当前行或选中行设为待办，按 ⌘回车 勾选或取消完成。")
+        setAccessibilityHelp("按 ⌘V 粘贴文字或图片，双击图片可放大预览。按 ⌘⇧L 将当前行或选中行设为待办，按 ⌘回车 勾选或取消完成。")
+        // Only import images we handle explicitly. Keep all other text plain.
         isRichText = false
         importsGraphics = false
         usesFontPanel = false
@@ -93,8 +105,9 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         textContainerInset = NSSize(width: 18, height: 1)
         drawsBackground = false
         focusRingType = .none
-        string = committed
+        storage.setAttributedString(initial)
         restyleAll()
+        arrangePhotos()
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -138,14 +151,17 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         guard textColorChanged || accent != self.accent else { return }
         self.accent = accent
         self.colors = colors
-        // Switching paper colors only changes the caret and drawn controls.
+        if hasPhotoGroups { arrangePhotos() }
+        // Only a light/dark switch also changes the text attributes.
         if textColorChanged { restyleAll() }
         needsDisplay = true
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        if newSize.width != frame.width { checklistMotion?.finish() }
+        let resized = newSize.width != frame.width
+        if resized { checklistMotion?.finish() }
         super.setFrameSize(newSize)
+        if resized && hasPhotoGroups { arrangePhotos() }
     }
 
     override var shouldDrawInsertionPoint: Bool { checklistMotion == nil && super.shouldDrawInsertionPoint }
@@ -162,7 +178,9 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         // NSTextView clips to the text container. Restore the original dirty
         // region so the checkbox halo can extend into the left margin.
         NSGraphicsContext.saveGraphicsState()
-        super.draw(dirtyRect)
+        // A tilted paper edge can extend into the adjoining line. Ask TextKit
+        // to paint the neighbours too, within the original graphics clip.
+        super.draw(hasPhotoGroups ? dirtyRect.insetBy(dx: 0, dy: -PhotoPrint.maximumOverhang) : dirtyRect)
         NSGraphicsContext.restoreGraphicsState()
         forEachCheckbox(in: dirtyRect) { line, rect in
             drawCheckbox(in: rect, completed: line.done == true)
@@ -195,16 +213,18 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
     }
 
     func commitText() {
-        guard !hasMarkedText(), !styling else { return }
+        guard !hasMarkedText(), !styling, let storage = textStorage else { return }
         updateStyle()
-        guard !committed.utf8.elementsEqual(string.utf8) else {
+        let content = NoteContent(storage)
+        arrangePhotos(in: content)
+        guard committed != content else {
             // A cancelled IME candidate can leave the text unchanged after
             // the previous delay expired during composition.
             if pendingChecklistOrder != nil { scheduleChecklistOrder(true) }
             return
         }
-        committed = string
-        let tasks = Checklist.progress(committed)
+        committed = content
+        let tasks = Checklist.progress(content.text)
         let hadTasks = hasTasks
         hasTasks = tasks != nil
         if hadTasks || hasTasks {
@@ -215,6 +235,110 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
             onChecklistChange?(tasks?.completed ?? 0, tasks?.total ?? 0)
         }
         changed(committed)
+    }
+
+    // Newlines and checklist markers are real editing boundaries. Only
+    // uninterrupted image characters can share a horizontal row.
+    private func photoSlots(for images: [NoteImage], in storage: NSTextStorage) -> [PhotoPrint.Slot?] {
+        let measure = textContainer?.size.width ?? 0
+        var slots: [PhotoPrint.Slot?] = []
+        slots.reserveCapacity(images.count)
+        while slots.count < images.count {
+            let start = slots.count
+            var end = start + 1
+            while end < images.count && images[end].offset == images[end - 1].offset + 1 { end += 1 }
+            let style = storage.attribute(.paragraphStyle, at: images[start].offset, effectiveRange: nil) as? NSParagraphStyle
+            let width = floor(measure - (style?.headIndent ?? 0)) - 1
+            slots += PhotoPrint.Slot.rows(count: end - start, width: width)
+        }
+        return slots
+    }
+
+    private func arrangePhotos(in content: NoteContent? = nil) {
+        guard let storage = textStorage, !hasMarkedText() else { return }
+        // A scrollbar can resize the view in the middle of Undo. Wait for
+        // commitText to supply the new attachment offsets in that case.
+        if content == nil && !committed.text.utf8.elementsEqual(storage.string.utf8) { return }
+        let images = (content ?? committed).images
+        let source = storage.string as NSString
+        // An explicit blank line or caption always ends a sequence.
+        func adjacent(_ index: Int) -> Bool {
+            guard index + 1 < images.count else { return false }
+            let end = images[index].offset + 1
+            let next = images[index + 1].offset
+            guard next < source.length, storage.attribute(.attachment, at: next, effectiveRange: nil) is NoteImageAttachment
+            else { return false }
+            if next == end { return true }
+            guard next > end, next - end <= 4 else { return false }
+            let line = Checklist.Line(source, at: end - 1)
+            guard line.end == end else { return false }
+            return next == line.next || (next == line.next + 2 && Checklist.state(in: source, at: line.next) != nil)
+        }
+        var grouped = false
+        var changed = false
+        var firstStyle: Int?
+        var position = 0
+        let slots = photoSlots(for: images, in: storage)
+        for (index, image) in images.enumerated() {
+            guard image.offset < storage.length,
+                  let attachment = storage.attribute(.attachment, at: image.offset, effectiveRange: nil) as? NoteImageAttachment
+            else { continue }
+            if firstStyle == nil { firstStyle = attachment.firstStyle }
+            let more = adjacent(index)
+            if more { grouped = true }
+            let groupIndex = more || position > 0 ? position : nil
+            position = more ? position + 1 : 0
+            let stacked = more && slots[index] == nil && slots[index + 1] == nil
+            guard attachment.arrange(ordinal: (firstStyle ?? 0) + index, heightLimit: photoHeightLimit,
+                                     groupIndex: groupIndex, hasNextPrint: stacked,
+                                     ink: groupIndex == nil ? nil : accent, slot: slots[index]) else { continue }
+            changed = true
+            let range = NSRange(location: image.offset, length: 1)
+            layoutManager?.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+            layoutManager?.invalidateDisplay(forCharacterRange: range)
+        }
+        if hasPhotoGroups != grouped {
+            hasPhotoGroups = grouped
+            layoutManager?.delegate = grouped ? self : nil
+            needsDisplay = true
+        } else if grouped && changed {
+            needsDisplay = true
+        }
+    }
+
+    // Keep a pair on one line even if a short caption precedes the first
+    // attachment. Never insert line breaks into the user's text.
+    nonisolated func layoutManager(_ manager: NSLayoutManager, shouldBreakLineByWordBeforeCharacterAt index: Int) -> Bool {
+        guard let storage = manager.textStorage, index < storage.length,
+              let image = storage.attribute(.attachment, at: index, effectiveRange: nil) as? NoteImageAttachment
+        else { return true }
+        return (image.slot?.column ?? 0) == 0
+    }
+
+    // Keep one editable glyph and one independent hit target per photo. Move
+    // only the line boundaries, leaving the full-size attachment bitmap intact.
+    nonisolated func layoutManager(_ manager: NSLayoutManager,
+                                   shouldSetLineFragmentRect fragment: UnsafeMutablePointer<NSRect>,
+                                   lineFragmentUsedRect used: UnsafeMutablePointer<NSRect>,
+                                   baselineOffset baseline: UnsafeMutablePointer<CGFloat>,
+                                   in container: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
+        guard glyphs.length > 0, let storage = manager.textStorage else { return false }
+        let range = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        var i = range.location
+        if Checklist.state(in: storage.string as NSString, at: i) != nil { i += 2 }
+        guard i < NSMaxRange(range),
+              let attachment = storage.attribute(.attachment, at: i, effectiveRange: nil) as? NoteImageAttachment,
+              let index = attachment.groupIndex, attachment.slot == nil else { return false }
+        let layout = attachment.printLayout(in: fragment.pointee, storage: storage, at: i)
+        let top = index > 0 ? layout.topInset : 0
+        let descent = fragment.pointee.height - baseline.pointee
+        let bottom = attachment.hasNextPrint ? descent + layout.bottomInset : 0
+        let reduction = top + bottom
+        guard reduction > 0, reduction < fragment.pointee.height * 0.6 else { return false }
+        fragment.pointee.size.height -= reduction
+        used.pointee.size.height -= reduction
+        baseline.pointee -= top
+        return true
     }
 
     private func scheduleChecklistOrder(_ needed: Bool) {
@@ -262,10 +386,18 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         var dirty = source.lineRange(for: NSRange(location: start, length: end - start))
         if start <= max(previousHeadingEnd, NSMaxRange(heading)) {
             let oldEnd = min(source.length, previousHeadingEnd + max(0, source.length - previousLength))
-            dirty = NSRange(location: 0, length: max(oldEnd, NSMaxRange(heading), NSMaxRange(dirty)))
+            // A shortened heading can leave oldEnd partway through a task.
+            // Restyling the whole task also needs to keep images past oldEnd.
+            dirty = source.lineRange(for: NSRange(location: 0, length: max(oldEnd, NSMaxRange(heading), NSMaxRange(dirty))))
         }
         previousLength = source.length
         previousHeadingEnd = NSMaxRange(heading)
+        // setAttributes clears stale checklist styles, but it also strips
+        // attachment attributes. Restore only those after restyling the rows.
+        var attachments: [(NSTextAttachment, NSRange)] = []
+        storage.enumerateAttribute(.attachment, in: dirty) { value, range, _ in
+            if let image = value as? NSTextAttachment { attachments.append((image, range)) }
+        }
         storage.beginEditing()
         if dirty.length > 0 { storage.setAttributes(attributes(title: false), range: dirty) }
         let updatedTitle = NSIntersectionRange(dirty, heading)
@@ -287,6 +419,10 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
                                       range: NSRange(location: position, length: 1))
             }
             position = line.next
+        }
+        for (image, range) in attachments {
+            storage.addAttribute(.attachment, value: image, range: range)
+            storage.removeAttribute(.strikethroughStyle, range: range)
         }
         storage.endEditing()
 
@@ -424,6 +560,15 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
             updateCheckCursor(event)
             return
         }
+        if event.clickCount == 2, !hasMarkedText(),
+           event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+           let popover = previewForPhoto(at: point) {
+            photoPreview?.close()
+            photoPreview = popover
+            popover.show(relativeTo: CGRect(origin: point, size: CGSize(width: 1, height: 1)),
+                         of: self, preferredEdge: .maxY)
+            return
+        }
         super.mouseDown(with: event)
         skipMarker()
     }
@@ -462,18 +607,91 @@ final class NoteEditor: NSTextView, NSTextStorageDelegate {
         if !removeCheckboxIfNeeded(forward: true) { super.deleteForward(sender) }
     }
 
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        NotePasteboard.imageTypes + [.fileURL, .rtfd] + super.readablePasteboardTypes
+    }
+
     override func paste(_ sender: Any?) {
-        guard let value = NSPasteboard.general.string(forType: .string) else {
-            super.pasteAsPlainText(sender)
-            return
+        if !paste(from: .general) { super.pasteAsPlainText(sender) }
+    }
+
+    override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if type == .rtfd || type == .fileURL || NotePasteboard.imageTypes.contains(type) {
+            return paste(from: board)
         }
-        insertText(value, replacementRange: selectedRange())
+        return super.readSelection(from: board, type: type)
+    }
+
+    @discardableResult
+    func paste(from board: NSPasteboard) -> Bool {
+        guard isEditable else { return false }
+        if let value = NotePasteboard.images(from: board) {
+            breakUndoCoalescing()
+            insertText(value, replacementRange: selectedRange())
+            breakUndoCoalescing()
+            undoManager?.setActionName("粘贴图片")
+        } else if let text = board.string(forType: .string) {
+            insertText(text, replacementRange: selectedRange())
+        } else {
+            return false
+        }
         scrollRangeToVisible(selectedRange())
+        return true
+    }
+
+    override func writeSelection(to board: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        guard let storage = textStorage, storage.containsAttachments(in: selectedRange()) else {
+            return super.writeSelection(to: board, types: types)
+        }
+        return NotePasteboard.write(storage.attributedSubstring(from: selectedRange()), to: board)
     }
 
     // Escape belongs to the input method. An unconsumed Escape must never
     // propagate to NSPanel's default cancel/close behavior.
     override func cancelOperation(_ sender: Any?) {
+        if photoPreview?.isShown == true { photoPreview?.close(); return }
         if hasMarkedText() { super.cancelOperation(sender) }
+    }
+}
+
+extension NoteEditor: NSPopoverDelegate {
+    // Resolve the actual tilted sheet, not the whitespace in its TextKit slot.
+    func previewForPhoto(at point: NSPoint) -> NSPopover? {
+        guard let manager = layoutManager, let container = textContainer, let storage = textStorage,
+              let screen = window?.screen ?? NSScreen.main else { return nil }
+        let local = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let glyph = manager.glyphIndex(for: local, in: container)
+        guard glyph < manager.numberOfGlyphs else { return nil }
+        let index = manager.characterIndexForGlyph(at: glyph)
+        guard index < storage.length,
+              let attachment = storage.attribute(.attachment, at: index, effectiveRange: nil) as? NoteImageAttachment
+        else { return nil }
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let position = manager.location(forGlyphAt: glyph)
+        let layout = attachment.printLayout(width: manager.attachmentSize(forGlyphAt: glyph).width)
+        let offset = CGPoint(x: local.x - line.minX - position.x - layout.center.x,
+                             y: line.minY + position.y - local.y - layout.center.y)
+        guard layout.paper.contains(offset.applying(CGAffineTransform(rotationAngle: -layout.angle))) else { return nil }
+
+        let image = attachment.previewImage
+        let scale = min(1, screen.visibleFrame.width * 0.70 / image.size.width,
+                        screen.visibleFrame.height * 0.70 / image.size.height)
+        let size = CGSize(width: ceil(image.size.width * scale), height: ceil(image.size.height * scale))
+        let controller = NSViewController()
+        controller.view = NSView(frame: CGRect(x: 0, y: 0, width: size.width + 20, height: size.height + 20))
+        let view = NSImageView(frame: controller.view.bounds.insetBy(dx: 10, dy: 10))
+        view.image = image
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.setAccessibilityLabel("图片预览")
+        controller.view.addSubview(view)
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.delegate = self
+        return popover
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if notification.object as? NSPopover === photoPreview { photoPreview = nil }
     }
 }

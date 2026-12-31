@@ -57,7 +57,7 @@ final class Workspace {
             emptyTrash: { [weak self] in self?.confirmErasure(nil) },
             settings: { [weak self] in self?.settings?() },
             drop: { [weak self] id, point in self?.open(id, droppedAt: point) }
-        ), placement: drawerPlacement, onMove: { [weak self] position in
+        ), placement: drawerPlacement, catStyle: catStyle, onMove: { [weak self] position in
             self?.drawerPlacement = position
             self?.onDrawerMoved?(position)
         })
@@ -66,7 +66,7 @@ final class Workspace {
 
     private func actions(for id: UUID) -> NoteActions {
         NoteActions(
-            changed: { [weak self] in self?.edit(id, text: $0) },
+            changed: { [weak self] in self?.edit(id, content: $0) },
             togglePin: { [weak self] in self?.pin(id) },
             toggleFold: { [weak self] in self?.fold(id) },
             close: { [weak self] in self?.close(id) },
@@ -78,9 +78,9 @@ final class Workspace {
         )
     }
 
-    private func edit(_ id: UUID, text: String) {
+    private func edit(_ id: UUID, content: NoteContent) {
         guard book.notes[id] != nil else { return }
-        book.notes[id]?.edit(text)
+        book.notes[id]?.edit(content)
         scheduleSave()
         if drawerUpdate == nil {
             let work = DispatchWorkItem { [weak self] in self?.refreshList() }

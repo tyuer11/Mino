@@ -43,7 +43,7 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
         self.note = note
         paperView = PaperView(id: note.id)
         self.actions = actions
-        self.editor = NoteEditor(text: note.text, typography: typography, changed: actions.changed)
+        self.editor = NoteEditor(content: note.content, typography: typography, changed: actions.changed)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
                    styleMask: [.borderless, .nonactivatingPanel, .resizable],
                    backing: .buffered, defer: false)
@@ -117,9 +117,7 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
         retry.onClick = { _ in actions.retry() }
         saveAs.onClick = { _ in actions.saveAs() }
         copyAll.onClick = { [weak self] _ in
-            guard let self else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(self.editor.string, forType: .string)
+            guard let self, NotePasteboard.write(self.editor.attributedString(), to: .general) else { return }
             self.copyAll.caption = "已复制"
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
                 self?.copyAll.caption = "复制"
@@ -224,6 +222,8 @@ final class NoteWindow: NSPanel, NSWindowDelegate {
     private func layoutWritingArea() {
         guard !note.isFolded else { return }
         let width = paperView.bounds.width
+        // The hover toolbar must not change the size of the prints underneath.
+        editor.photoHeightLimit = max(100, Self.editorFrame(in: paperView.bounds, top: Self.topMargin, failed: false).height - 5)
         // Grow the tracking area immediately so the pointer can travel to
         // the buttons. At rest the whole first line belongs to the editor.
         let hitHeight = header.showingTools ? Self.toolbarHeight : Self.topMargin

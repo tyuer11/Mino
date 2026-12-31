@@ -32,6 +32,16 @@ final class ChecklistMotion {
             let glyph = manager.glyphIndexForCharacter(at: index)
             return origin + manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
         }
+        // A strip cut between overlapping prints would carry a torn-off
+        // corner of its neighbour. Only animate moves with intact boundaries.
+        func splitsPrints(at index: Int) -> Bool {
+            guard index > 0, index < storage.length else { return false }
+            let image = index + (Checklist.state(in: storage.string as NSString, at: index) == nil ? 0 : 2)
+            guard image < storage.length,
+                  let attachment = storage.attribute(.attachment, at: image, effectiveRange: nil) as? NoteImageAttachment
+            else { return false }
+            return (attachment.groupIndex ?? 0) > 0
+        }
 
         var slices: [Slice] = []
         for blocks in moves {
@@ -43,6 +53,7 @@ final class ChecklistMotion {
             for block in blocks.sorted(by: { $0.source < $1.source }) {
                 let y = top(block.destination.location)
                 let end = NSMaxRange(block.destination)
+                guard !splitsPrints(at: block.destination.location), !splitsPrints(at: end) else { return nil }
                 let bottom: CGFloat
                 if end < storage.length {
                     bottom = top(end)

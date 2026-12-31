@@ -1,28 +1,55 @@
 import AppKit
 
 extension NoteEditor {
-    private struct PrefixEdit {
+    private struct ChecklistEdit {
         var range: NSRange
         var value: String
     }
 
-    // Merge the edit and the move into one TextKit replacement, so Undo
-    // restores both the checkbox and its position in a single step.
-    private func editChecklist(_ range: NSRange, value: String, selection: NSRange, name: String, completing: Bool = false) {
-        let proposed = (string as NSString).replacingCharacters(in: range, with: value)
-        if let ordered = Checklist.ordered(proposed, selection: selection) {
-            let inserted = NSRange(location: range.location, length: value.utf16.count)
-            let span = NSUnionRange(inserted, ordered.range)
-            let old = NSRange(location: span.location, length: span.length - inserted.length + range.length)
-            replaceChecklist(old, value: (ordered.text as NSString).substring(with: span),
-                             selection: ordered.selection, name: name)
-            animateChecklist(ordered.moves, completing: completing)
-        } else {
-            replaceChecklist(range, value: value, selection: selection, name: name)
-        }
+    private func checklistSnapshot() -> NSMutableAttributedString? {
+        guard let storage = textStorage,
+              storage.containsAttachments(in: NSRange(location: 0, length: storage.length)) else { return nil }
+        return NSMutableAttributedString(attributedString: storage)
     }
 
-    private func replaceChecklist(_ range: NSRange, value: String, selection: NSRange, name: String) {
+    // Merge the edit and the move into one TextKit replacement, so Undo
+    // restores both the checkbox and its position in a single step.
+    private func editChecklist(_ edits: [ChecklistEdit], selection: NSRange, name: String, completing: Bool = false) {
+        guard let first = edits.first, let last = edits.last else { return }
+        let range = NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
+        let source = string as NSString
+        let rich = checklistSnapshot()
+        let proposed: String
+        if let rich {
+            // Work backwards to preserve each original UTF-16 range. Plain
+            // prefixes must never inherit an adjacent attachment attribute.
+            for edit in edits.reversed() {
+                rich.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.value))
+            }
+            proposed = rich.string
+        } else {
+            var pieces: [String] = []
+            var cursor = range.location
+            for edit in edits {
+                if cursor < edit.range.location {
+                    pieces.append(source.substring(with: NSRange(location: cursor, length: edit.range.location - cursor)))
+                }
+                pieces.append(edit.value)
+                cursor = NSMaxRange(edit.range)
+            }
+            proposed = source.replacingCharacters(in: range, with: pieces.joined())
+        }
+        let ordered = Checklist.ordered(proposed, selection: selection, attributed: rich)
+        let delta = proposed.utf16.count - source.length
+        let inserted = NSRange(location: range.location, length: range.length + delta)
+        let span = ordered.map { NSUnionRange(inserted, $0.range) } ?? inserted
+        let old = NSRange(location: span.location, length: span.length - delta)
+        let value: Any = rich?.attributedSubstring(from: span) ?? ((ordered?.text ?? proposed) as NSString).substring(with: span)
+        replaceChecklist(old, value: value, selection: ordered?.selection ?? selection, name: name)
+        if let ordered { animateChecklist(ordered.moves, completing: completing) }
+    }
+
+    private func replaceChecklist(_ range: NSRange, value: Any, selection: NSRange, name: String) {
         breakUndoCoalescing()
         insertText(value, replacementRange: range)
         breakUndoCoalescing()
@@ -32,17 +59,18 @@ extension NoteEditor {
 
     func orderChecklist() {
         let selection = selectedRange()
-        guard let ordered = Checklist.ordered(string, selection: selection) else { return }
-        replaceChecklist(ordered.range, value: (ordered.text as NSString).substring(with: ordered.range),
-                         selection: ordered.selection, name: "整理待办")
+        let rich = checklistSnapshot()
+        guard let ordered = Checklist.ordered(string, selection: selection, attributed: rich) else { return }
+        let value: Any = rich?.attributedSubstring(from: ordered.range) ?? (ordered.text as NSString).substring(with: ordered.range)
+        replaceChecklist(ordered.range, value: value, selection: ordered.selection, name: "整理待办")
         if selection != ordered.selection { scrollRangeToVisible(ordered.selection) }
         animateChecklist(ordered.moves, completing: false)
     }
 
     /// Replace the affected paragraphs as one native, undoable edit. Apply
     /// prefix deltas to the selection so the caret stays next to the same text.
-    private func replacePrefixes(_ edits: [PrefixEdit], name: String, completing: Bool = false) {
-        guard let first = edits.first, let last = edits.last else { return }
+    private func replacePrefixes(_ edits: [ChecklistEdit], name: String, completing: Bool = false) {
+        guard let first = edits.first else { return }
         let old = selectedRange()
         func mapped(_ index: Int) -> Int {
             var delta = 0
@@ -57,20 +85,9 @@ extension NoteEditor {
             return index + delta
         }
 
-        let span = NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
-        let source = string as NSString
-        var pieces: [String] = []
-        var cursor = span.location
-        for edit in edits {
-            if cursor < edit.range.location {
-                pieces.append(source.substring(with: NSRange(location: cursor, length: edit.range.location - cursor)))
-            }
-            pieces.append(edit.value)
-            cursor = NSMaxRange(edit.range)
-        }
-        let start = old.length == 0 ? mapped(old.location) : (old.location == span.location ? span.location : mapped(old.location))
+        let start = old.length > 0 && old.location == first.range.location ? old.location : mapped(old.location)
         let end = mapped(NSMaxRange(old))
-        editChecklist(span, value: pieces.joined(), selection: NSRange(location: start, length: end - start),
+        editChecklist(edits, selection: NSRange(location: start, length: end - start),
                       name: name, completing: completing)
     }
 
@@ -80,10 +97,10 @@ extension NoteEditor {
         let lines = Checklist.lines(source, selection: selectedRange(), expandList: true)
         let items = lines.filter { $0.end > $0.start || lines.count == 1 }
         let remove = items.allSatisfy { $0.done != nil }
-        let edits: [PrefixEdit] = items.compactMap { line in
+        let edits: [ChecklistEdit] = items.compactMap { line in
             if !remove && line.done != nil { return nil }
-            return PrefixEdit(range: NSRange(location: line.start, length: line.listPrefix(source)),
-                              value: remove ? "" : Checklist.pending)
+            return ChecklistEdit(range: NSRange(location: line.start, length: line.listPrefix(source)),
+                                 value: remove ? "" : Checklist.pending)
         }
         replacePrefixes(edits, name: remove ? "取消待办列表" : "设为待办列表")
         skipMarker()
@@ -101,7 +118,7 @@ extension NoteEditor {
         guard isEditable, !hasMarkedText() else { return }
         let complete = items.contains { $0.done == false }
         let edits = items.filter { $0.done != nil && $0.done != complete }.map { line in
-            PrefixEdit(range: NSRange(location: line.start, length: 1), value: complete ? "☑" : "☐")
+            ChecklistEdit(range: NSRange(location: line.start, length: 1), value: complete ? "☑" : "☐")
         }
         let offset = enclosingScrollView?.contentView.bounds.origin
         replacePrefixes(edits, name: complete ? "完成待办" : "重新打开待办", completing: complete)
@@ -126,20 +143,20 @@ extension NoteEditor {
                 guard next.done == true else { break }
                 last = next
             }
-            var tail = ""
-            if last.end > line.end {
-                tail = source.substring(with: NSRange(location: line.next, length: last.end - line.next))
-                tail += source.substring(with: NSRange(location: line.end, length: line.next - line.end))
+            let tail = NSMutableAttributedString(string: "")
+            if last.end > line.end, let storage = textStorage {
+                tail.append(storage.attributedSubstring(from: NSRange(location: line.next, length: last.end - line.next)))
+                tail.append(storage.attributedSubstring(from: NSRange(location: line.end, length: line.next - line.end)))
             }
             let span = NSRange(location: line.start, length: last.end - line.start)
-            replaceChecklist(span, value: tail, selection: NSRange(location: line.start + tail.utf16.count, length: 0),
+            replaceChecklist(span, value: tail, selection: NSRange(location: line.start + tail.length, length: 0),
                              name: "结束待办列表")
         } else {
             let start = max(line.start + 2, selection.location)
             let replace = NSRange(location: start, length: max(0, NSMaxRange(selection) - start))
             let value = "\n" + Checklist.pending
-            editChecklist(replace, value: value, selection: NSRange(location: start + value.utf16.count, length: 0),
-                          name: "添加待办")
+            editChecklist([ChecklistEdit(range: replace, value: value)],
+                          selection: NSRange(location: start + value.utf16.count, length: 0), name: "添加待办")
         }
         scrollRangeToVisible(selectedRange())
         return true

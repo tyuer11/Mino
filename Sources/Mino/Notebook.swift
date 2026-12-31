@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// State transitions are applied to a candidate copy before a window is hidden or destroyed.
 struct Notebook {
@@ -59,6 +59,28 @@ struct Notebook {
 }
 
 enum NoteExport {
+    static func fileExtension(for note: Note) -> String { note.images.isEmpty ? "txt" : "rtfd" }
+
+    static func writeCopy(_ note: Note, to url: URL, overwrite: Bool) throws {
+        if note.images.isEmpty {
+            try Data(note.text.utf8).write(to: url, options: overwrite ? .atomic : .withoutOverwriting)
+            return
+        }
+        let text = note.content.attributedText()
+        let package = try text.fileWrapper(from: NSRange(location: 0, length: text.length),
+                                           documentAttributes: [.documentType: NSAttributedString.DocumentType.rtfd])
+        if overwrite {
+            try package.write(to: url, options: .atomic, originalContentsURL: nil)
+        } else {
+            // FileWrapper can overwrite an existing directory. Publish the
+            // complete package with the same no-overwrite policy as TXT.
+            let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID()).rtfd")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try package.write(to: temporary, options: [], originalContentsURL: nil)
+            try FileManager.default.moveItem(at: temporary, to: url)
+        }
+    }
+
     static func filename(for note: Note) -> String {
         var invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
         // Keep combining sequences (such as emoji professions) intact.
@@ -77,10 +99,9 @@ enum NoteExport {
             var count = 1
             while true {
                 let suffix = count == 1 ? "" : " (\(count))"
-                let url = directory.appendingPathComponent(name + suffix + ".txt")
+                let url = directory.appendingPathComponent(name + suffix).appendingPathExtension(fileExtension(for: note))
                 do {
-                    // Exclusive creation also protects against another writer racing the export.
-                    try Data(note.text.utf8).write(to: url, options: .withoutOverwriting)
+                    try writeCopy(note, to: url, overwrite: false)
                     break
                 } catch let e as CocoaError where e.code == .fileWriteFileExists {
                     count += 1

@@ -78,7 +78,7 @@ final class DrawerModel: ObservableObject {
         var results = records.filter { note in
             if note.isDraft { return !inTrash && keyword.isEmpty }
             return (note.status == .trash) == inTrash &&
-             (keyword.isEmpty || note.text.range(of: keyword, options: .caseInsensitive) != nil
+             (keyword.isEmpty || note.content.plainText.range(of: keyword, options: .caseInsensitive) != nil
              || note.title.range(of: keyword, options: .caseInsensitive) != nil)
         }
         if inTrash { results.sort { ($0.trashedAt ?? .distantPast) > ($1.trashedAt ?? .distantPast) } }

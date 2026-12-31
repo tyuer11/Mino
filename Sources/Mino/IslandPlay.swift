@@ -15,6 +15,13 @@ struct IslandTrack: Equatable {
     let radius, smallHeight: CGFloat
     let ringCenter: CGPoint
 
+    var duelArea: CGRect {
+        let end = hasCamera ? left.maxX : right.minX
+        return CGRect(x: bounds.minX + 12, y: bounds.minY,
+                      width: max(0, end - bounds.minX - 12), height: bounds.height)
+    }
+    var canDuel: Bool { wing >= 20 && duelArea.width >= 40 && bounds.height >= 20 }
+
     init(in bounds: CGRect, wing: CGFloat, hasCamera: Bool) {
         self.bounds = bounds
         self.wing = wing
@@ -109,12 +116,15 @@ struct IslandPlay {
     }
 
     init(track: IslandTrack, pet: IslandBehavior, celebration: CGFloat? = nil, attentive: Bool = false) {
+        self.init(track: track, sample: pet.sample, celebration: celebration, attentive: attentive)
+    }
+
+    init(track: IslandTrack, sample: IslandBehavior.Sample, celebration: CGFloat? = nil, attentive: Bool = false) {
         bounds = track.bounds
         right = track.right
         hasCamera = track.hasCamera
         radius = track.radius
         ringCenter = track.ringCenter
-        let sample = pet.sample
         facesRight = sample.facesRight
         var pose = sample.pose
         pose.celebration = celebration

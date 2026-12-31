@@ -10,10 +10,11 @@ func runStorageTests() throws {
 
     try verifyTextAndExport(in: root)
     try verifySQLiteRollback(in: root)
+    try verifyImagePersistence(in: root)
     try verifyDatabaseRecovery(in: root)
     try verifyMeeting(in: root)
     verifyMonitorGeometry()
-    print("PASS SQLite round trips, rollback, recovery, TXT export, meeting states and display geometry")
+    print("PASS SQLite round trips, image migration, rollback, recovery, export, meeting states and display geometry")
 }
 
 private func fixture(_ text: String, _ paper: Paper = .malt, _ time: Int = 1) -> Note {
@@ -125,6 +126,86 @@ private func verifySQLiteRollback(in root: URL) throws {
     try db.save(changed)
     let afterRetry = try Database(file: file).notebook
     precondition(afterRetry.notes == changed.notes && afterRetry.notes[a.id]?.modified == later)
+}
+
+private func verifyImagePersistence(in root: URL) throws {
+    let file = root.appendingPathComponent("images.sqlite")
+    func expect(_ sql: String, _ value: Int32) throws {
+        var connection: OpaquePointer?
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt); sqlite3_close(connection) }
+        guard sqlite3_open_v2(file.path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(connection, sql, -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else { throw DatabaseError.failure(sql) }
+        precondition(sqlite3_column_int(stmt, 0) == value, sql)
+    }
+    let legacy = fixture("旧文字\u{FFFC}保留")
+    try Database(file: file).save(notebook([legacy]))
+    try expect("PRAGMA user_version", 1)
+    let db = try Database(file: file)
+    let first = Data(repeating: 0xAB, count: 16384)
+    let second = Data([0, 0xFF, 0x80])
+    var note = Note()
+    note.edit(NoteContent(text: "\u{FFFC}\u{FFFC}", images: [
+        NoteImage(offset: 0, data: first), NoteImage(offset: 1, data: second)
+    ]))
+    precondition(!note.isDraft)
+    let added = notebook([legacy, note])
+    try runSQL("CREATE TRIGGER fail_insert BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'insert failed'); END", in: file)
+    do {
+        try db.save(added)
+        preconditionFailure("Failed first image did not roll back the upgrade")
+    } catch DatabaseError.failure(let message) { precondition(message.contains("insert failed")) }
+    try expect("PRAGMA user_version", 1)
+    try runSQL("DROP TRIGGER fail_insert", in: file)
+    try db.save(added)
+    try expect("PRAGMA user_version", 2)
+    try expect("SELECT COUNT(*) FROM notes WHERE LENGTH(meta) >= 16384", 0)
+    let reopened = try Database(file: file)
+    precondition(reopened.notebook.notes == added.notes)
+
+    try runSQL("""
+        CREATE TRIGGER reject_image BEFORE UPDATE OF data ON images
+        BEGIN SELECT RAISE(ABORT, 'image changed'); END;
+        """, in: file)
+    note.isPinned = true
+    try reopened.save(notebook([legacy, note]))
+    note.text = "🌿" + note.text
+    note.images[0].offset = 2
+    note.images[1].offset = 3
+    let shifted = notebook([legacy, note])
+    try reopened.save(shifted)
+    note.images[0] = NoteImage(offset: 2, data: second)
+    note.text += "后缀"
+    do {
+        try reopened.save(notebook([legacy, note]))
+        preconditionFailure("Image write failure did not roll back text")
+    } catch DatabaseError.failure(let message) { precondition(message.contains("image changed")) }
+    let rolledBack = try Database(file: file).notebook
+    precondition(reopened.notebook.notes == shifted.notes && rolledBack.notes == shifted.notes)
+    try runSQL("DROP TRIGGER reject_image", in: file)
+    note.text = shifted.notes[note.id]!.text // Replacement at the same offset with identical text.
+    try reopened.save(notebook([legacy, note]))
+    let replaced = try Database(file: file).notebook
+    precondition(replaced.notes[note.id] == note)
+
+    note.images.removeLast()
+    note.text.removeLast()
+    var remaining = notebook([legacy, note])
+    remaining.dismiss(note.id, to: .trash)
+    try reopened.save(remaining)
+    let trashed = try Database(file: file).notebook
+    precondition(trashed.notes == remaining.notes)
+    try runSQL("UPDATE image_positions SET position=100000", in: file)
+    do {
+        _ = try Database(file: file)
+        preconditionFailure("Invalid image position reached the editor")
+    } catch DatabaseError.damaged {}
+    try runSQL("UPDATE image_positions SET position=2", in: file)
+    remaining.erase(note.id)
+    try reopened.save(remaining)
+    try expect("SELECT COUNT(*) FROM images", 0)
+    try expect("SELECT COUNT(*) FROM image_positions", 0)
 }
 
 private func verifyDatabaseRecovery(in root: URL) throws {

@@ -317,8 +317,7 @@ struct PreferencesView: View {
                     }.frame(height: 54)
                     Divider()
                     HStack(spacing: 20) {
-                        Text("灵动岛小猫")
-                        Spacer(minLength: 0)
+                        CatStylePreview(style: controller.catStyle)
                         ForEach(IslandCatStyle.allCases, id: \.self) { style in
                             catButton(style)
                         }
@@ -410,6 +409,46 @@ struct PreferencesView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
+        }
+    }
+
+    // Use the space before the two buttons, so the preview stays visible
+    // even when the drawer is docked at the side. Neither hit target moves.
+    private struct CatStylePreview: View {
+        let style: IslandCatStyle
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var previous: IslandCatStyle?
+
+        var body: some View {
+            Text("灵动岛小猫")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: style) { old, _ in previous = reduceMotion ? nil : old }
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: previous) { [previous, reduceMotion] label, elapsed in
+                    if let previous, previous != style, !reduceMotion, elapsed > 0, elapsed < IslandDuel.duration {
+                        let opacity = min(1, elapsed * 9, (IslandDuel.duration - elapsed) * 6)
+                        label.opacity(1 - opacity).overlay {
+                            Canvas { context, size in
+                                let bounds = CGRect(origin: .zero, size: size)
+                                let home = CGRect(x: bounds.midX - 22, y: bounds.midY - 14, width: 44, height: 28)
+                                context.withCGContext { c in
+                                    IslandDuel(from: previous, to: style, elapsed: elapsed,
+                                               arena: bounds.insetBy(dx: 6, dy: 0), home: home).draw(in: c, clip: bounds)
+                                }
+                            }
+                            .frame(height: 40)
+                            .background(.black)
+                            .clipShape(Capsule())
+                            .opacity(opacity)
+                            .accessibilityHidden(true)
+                        }
+                    } else {
+                        label
+                    }
+                } keyframes: { _ in
+                    MoveKeyframe(0)
+                    LinearKeyframe(IslandDuel.duration, duration: IslandDuel.duration)
+                }
+                .accessibilityLabel("灵动岛小猫")
         }
     }
 

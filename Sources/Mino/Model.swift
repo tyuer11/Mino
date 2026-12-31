@@ -52,10 +52,35 @@ struct Placement: Codable, Equatable {
     var height: CGFloat
 }
 
+struct NoteImage: Equatable {
+    // UTF-16 position of the attachment character in the TextKit buffer.
+    var offset: Int
+    let data: Data
+}
+
+struct NoteContent: Equatable {
+    var text: String
+    var images: [NoteImage] = []
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text.utf8.elementsEqual(rhs.text.utf8) && lhs.images == rhs.images
+    }
+
+    var plainText: String {
+        guard !images.isEmpty else { return text }
+        let result = NSMutableString(string: text)
+        for image in images.reversed() {
+            result.replaceCharacters(in: NSRange(location: image.offset, length: 1), with: "[图片]")
+        }
+        return result as String
+    }
+}
+
 struct Note: Codable, Identifiable, Equatable {
     static let ballSize = CGSize(width: 68, height: 68)
     var id = UUID()
     var text = ""
+    var images: [NoteImage] = []
     var paper: Paper = .malt
     var isPinned = false
     var isFolded = false
@@ -67,12 +92,18 @@ struct Note: Codable, Identifiable, Equatable {
     var placement: Placement?
     var layerOrder: Int64 = 0
 
+    // SQLite stores image bytes separately from the frequently updated metadata.
+    private enum CodingKeys: String, CodingKey {
+        case id, text, paper, isPinned, isFolded, created, modified, isDraft, status, trashedAt, placement, layerOrder
+    }
+
+    var content: NoteContent { NoteContent(text: text, images: images) }
     var title: String { line(0) ?? "无标题便签" }
     var summary: String { line(1) ?? "" }
 
     private func line(_ index: Int) -> String? {
         var left = index
-        let source = text as NSString
+        let source = content.plainText as NSString
         var end = 0
         while end < source.length {
             let range = source.lineRange(for: NSRange(location: end, length: 0))
@@ -89,19 +120,24 @@ struct Note: Codable, Identifiable, Equatable {
     }
 
     mutating func edit(_ value: String, at date: Date = Date()) {
-        guard text.utf8.elementsEqual(value.utf8) == false else { return }
-        text = value
-        if isDraft && !value.allSatisfy({ $0.isWhitespace }) {
+        edit(NoteContent(text: value), at: date)
+    }
+
+    mutating func edit(_ value: NoteContent, at date: Date = Date()) {
+        guard content != value else { return }
+        text = value.text
+        images = value.images
+        if isDraft && !text.allSatisfy({ $0.isWhitespace }) {
             // A just-inserted, otherwise empty checklist is still a draft.
-            isDraft = (value.hasPrefix(Checklist.pending) || value.hasPrefix(Checklist.checked))
-                && value.dropFirst(2).allSatisfy { $0.isWhitespace }
+            isDraft = (text.hasPrefix(Checklist.pending) || text.hasPrefix(Checklist.checked))
+                && text.dropFirst(2).allSatisfy { $0.isWhitespace }
         }
         modified = date
     }
 }
 
 struct NoteActions {
-    var changed: (String) -> Void
+    var changed: (NoteContent) -> Void
     var togglePin: () -> Void
     var toggleFold: () -> Void
     var close: () -> Void

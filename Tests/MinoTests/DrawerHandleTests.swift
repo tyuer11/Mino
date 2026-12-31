@@ -199,10 +199,23 @@ func testDrawerHandle() throws {
           !readout.isHiddenOrHasHiddenAncestor, handle.level > panel.level else {
         throw HandleError("Open island lost the live cat or count")
     }
+    let playDuel = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion &&
+        IslandTrack(in: readout.bounds, wing: readout.wing, hasCamera: readout.hasCamera).canDuel
+    guard playDuel ? readout.challenge?.previous == .ginger : readout.challenge == nil else {
+        throw HandleError("Style change ignored the incumbent or Reduce Motion")
+    }
+    let start = readout.challenge?.started
+    drawer.update(notes: notes, placement: .island, hover: true, catStyle: .pixel)
+    guard readout.challenge?.started == start, readout.progress == IslandProgress(notes: 1) else {
+        throw HandleError("Refreshing the count restarted the duel")
+    }
     if layout.hasCamera {
         try checkCrossing(over: readout, handle: handle, wing: layout.islandWingWidth)
     }
     drawer.update(notes: notes, placement: .island, hover: true)
+    guard readout.style == .ginger, !playDuel || readout.challenge?.previous == .pixel else {
+        throw HandleError("A second selection did not replace the duel")
+    }
     guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw HandleError("Island bitmap") }
     guard host.hitTest(panel.convertPoint(fromScreen: outside)) == nil else {
         throw HandleError("Transparent margins intercept clicks")
@@ -247,7 +260,9 @@ func testDrawerHandle() throws {
     settle(0.22)
     guard !panel.isVisible else { throw HandleError("Disabled hover") }
     gesture(in: handle, start: grip, end: CGPoint(x: screen.area.maxX - 2, y: screen.area.midY - 100))
-    guard tab.kind == .right && committed.count == 4 && !panel.isVisible else { throw HandleError("Dock after island") }
+    guard tab.kind == .right && committed.count == 4 && !panel.isVisible, readout.challenge == nil else {
+        throw HandleError("Dock after island")
+    }
     print("PASS tab and title drags, cancel, real host corners, physical notch hover, exit, reversal and search")
 }
 
@@ -308,6 +323,76 @@ private func testPixelCatFace() throws {
 }
 
 @MainActor
+private func testIslandDuel(track: IslandTrack, home: CGRect) throws {
+    let arena = track.duelArea
+    let w = Int(track.bounds.width), h = Int(track.bounds.height)
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.translateBy(x: 0, y: CGFloat(h))
+    ctx.scaleBy(x: 1, y: -1)
+    let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
+    for selected in IslandCatStyle.allCases {
+        let previous: IslandCatStyle = selected == .ginger ? .pixel : .ginger
+        func frame(_ t: CGFloat) -> IslandDuel {
+            IslandDuel(from: previous, to: selected, elapsed: t, arena: arena, home: home)
+        }
+        let standoff = frame(1.72), hit = frame(IslandDuel.impact), retreat = frame(2.83)
+        let end = frame(IslandDuel.duration)
+        guard frame(0).resident.rect == home, frame(0).resident.style == previous,
+              frame(0.5).resident.pose.roar > 0.8, frame(1.25).challenger.pose.roar > 0.8,
+              standoff.resident.pose.arch == 1, standoff.challenger.pose.arch == 1,
+              standoff.resident.facesRight, !standoff.challenger.facesRight,
+              standoff.resident.rect.maxX < standoff.challenger.rect.minX,
+              frame(1.91).resident.pose.swat == 1, hit.challenger.pose.swat == 1,
+              hit.challenger.rect.minX < hit.resident.rect.maxX,
+              !retreat.resident.facesRight, retreat.resident.pose.walk == 1,
+              retreat.resident.rect.midX < standoff.resident.rect.midX,
+              end.resident.rect.maxX < arena.minX, end.challenger.style == selected,
+              end.challenger.rect == home, end.challenger.facesRight,
+              frame(3.7).challenger.pose.celebration != nil, end.challenger.pose.celebration == nil else {
+            throw HandleError("Incorrect duel order, contact, escape or handoff")
+        }
+        for scene in [frame(0.2), frame(0.5), standoff, hit, retreat, end] {
+            ctx.clear(track.bounds)
+            scene.draw(in: ctx)
+            var resident = 0, challenger = 0
+            for y in 0..<h {
+                for x in 0..<w where pixels[(w * y + x) * 4 + 3] > 0 {
+                    let p = CGPoint(x: x, y: y)
+                    guard x >= 12, p.x < (track.hasCamera ? track.wing : track.right.minX) else {
+                        throw HandleError("The duel covered the camera or count")
+                    }
+                    if scene.resident.rect.contains(p) { resident += 1 }
+                    if scene.challenger.rect.contains(p) { challenger += 1 }
+                }
+            }
+            guard resident + challenger > 20, scene.resident.pose.arch < 1 || min(resident, challenger) > 20 else {
+                throw HandleError("Missing duel participants")
+            }
+        }
+    }
+
+    for start in [track.first, track.ring] {
+        let origin = IslandBehavior.Sample(pose: IslandCat(time: 8, bite: start == track.ring ? 1 : 0),
+                                           distance: start, facesRight: start > track.home)
+        let challenge = IslandReadout.Challenge(previous: .pixel, origin: origin, home: track.home, now: 10)
+        var last = start
+        for t in stride(from: challenge.started, to: challenge.arrival, by: 1.0 / 60) {
+            guard let returning = challenge.returning(at: t),
+                  abs(returning.distance - track.home) <= abs(last - track.home),
+                  abs(last - returning.distance) < 7, returning.pose.bite == 0 else {
+                throw HandleError("Resident teleported while returning to the left wing")
+            }
+            last = returning.distance
+        }
+        guard abs(last - track.home) < 1, challenge.returning(at: challenge.arrival) == nil,
+              challenge.facingRight == (start < track.home) else {
+            throw HandleError("Resident failed to reach the duel")
+        }
+    }
+}
+
+@MainActor
 private func testIslandPlay() throws {
     try testPixelCatFace()
     for (width, height, camera) in [(311, 35, true), (260, 30, false), (192, 22, false)] {
@@ -319,6 +404,7 @@ private func testIslandPlay() throws {
         var pet = IslandBehavior(track: track)
         var rng = CatRandom(value: 8)
         let rest = IslandPlay(track: track, pet: pet)
+        try testIslandDuel(track: track, home: rest.cat)
         var previous = rest.cat
         var counts = Set<Int>()
         var poses = [rest]
@@ -408,6 +494,6 @@ private func testIslandPlay() throws {
             }
         }
     }
-    print("PASS transparent hops, flat external walk, random resting spots and elastic progress ring")
+    print("PASS two-way cat duels, transparent hops, flat external walk, random resting spots and elastic progress ring")
 }
 #endif

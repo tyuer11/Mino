@@ -123,8 +123,10 @@ enum Checklist {
     }
 
     /// Keep each run of tasks independent. A new, still-empty input row can
-    /// stay where Return put it until there is something to move.
-    static func ordered(_ text: String, selection: NSRange = NSRange()) -> Ordering? {
+    /// stay where Return put it until there is something to move. If provided,
+    /// the attributed copy follows the same row moves, including its images.
+    static func ordered(_ text: String, selection: NSRange = NSRange(),
+                        attributed: NSMutableAttributedString? = nil) -> Ordering? {
         guard text.contains("☑"), text.contains("☐") else { return nil }
         let source = text as NSString
         var result: NSMutableString?
@@ -152,6 +154,7 @@ enum Checklist {
             // Keep the separators in their original slots, even for mixed
             // CRLF/LF or an unterminated last line. Map by row, not by title.
             var replacement = ""
+            let rich = attributed.map { _ in NSMutableAttributedString(string: "") }
             var start = first.start
             var selected: NSRange?
             var blocks: [Block] = []
@@ -166,8 +169,15 @@ enum Checklist {
                                         completed: row.done == true))
                 }
                 previousEnd = row.next
-                replacement += source.substring(with: NSRange(location: row.start, length: length))
-                replacement += source.substring(with: NSRange(location: slot.end, length: separator))
+                let body = NSRange(location: row.start, length: length)
+                let newline = NSRange(location: slot.end, length: separator)
+                if let rich, let attributed {
+                    rich.append(attributed.attributedSubstring(from: body))
+                    rich.append(attributed.attributedSubstring(from: newline))
+                } else {
+                    replacement += source.substring(with: body)
+                    replacement += source.substring(with: newline)
+                }
                 if selection.length == 0 {
                     if (row.start...row.end).contains(selection.location) {
                         mapped.location = start + selection.location - row.start
@@ -190,12 +200,16 @@ enum Checklist {
                 let upper = NSMaxRange(mapped) > start ? NSMaxRange(mapped) : NSMaxRange(selected)
                 mapped = NSRange(location: lower, length: upper - lower)
             }
-            if result == nil { result = NSMutableString(string: text) }
-            result?.replaceCharacters(in: span, with: replacement)
+            if let rich {
+                attributed?.replaceCharacters(in: span, with: rich)
+            } else {
+                if result == nil { result = NSMutableString(string: text) }
+                result?.replaceCharacters(in: span, with: replacement)
+            }
             changed = changed.map { NSUnionRange($0, span) } ?? span
         }
-        guard let result, let changed else { return nil }
-        return Ordering(text: result as String, range: changed, selection: mapped, moves: moves)
+        guard let changed, let ordered = attributed?.string ?? (result as String?) else { return nil }
+        return Ordering(text: ordered, range: changed, selection: mapped, moves: moves)
     }
 }
 

@@ -126,14 +126,14 @@ extension Workspace {
             guard let self, let note = self.book.notes[id] else { return }
             let panel = NSSavePanel()
             panel.title = "另存便签副本"
-            panel.allowedContentTypes = [.plainText]
-            panel.nameFieldStringValue = NoteExport.filename(for: note) + ".txt"
+            panel.allowedContentTypes = [note.images.isEmpty ? .plainText : .rtfd]
+            panel.nameFieldStringValue = NoteExport.filename(for: note) + "." + NoteExport.fileExtension(for: note)
             panel.level = .modalPanel
             NSApp.activate()
             guard panel.runModal() == .OK, let url = panel.url else { return }
             do {
-                try note.text.write(to: url, atomically: true, encoding: .utf8)
-                self.notice.show("已另存为文本文件")
+                try NoteExport.writeCopy(note, to: url, overwrite: true)
+                self.notice.show(note.images.isEmpty ? "已另存为文本文件" : "已另存为图文文件")
             } catch {
                 let alert = NSAlert(error: error)
                 alert.window.level = .modalPanel
@@ -155,7 +155,7 @@ extension Workspace {
         let panel = NSOpenPanel()
         panel.title = "导出 \(notes.count) 张便签"
         panel.prompt = "导出到此处"
-        panel.message = "每张便签保存为一个 TXT 文件。跳过废纸篓，遇到同名文件会自动加序号。"
+        panel.message = "文字便签保存为 TXT，含图片的便签保存为 RTFD。跳过废纸篓，遇到同名文件会自动加序号。"
         panel.allowsMultipleSelection = false
         panel.canChooseFiles = false
         panel.canChooseDirectories = true

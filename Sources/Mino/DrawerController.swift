@@ -47,6 +47,7 @@ final class DrawerController {
     private let buttonHeld: () -> Bool
 
     init(actions: DrawerActions, placement: DrawerPlacement = .edge(left: false),
+         catStyle: IslandCatStyle = .ginger,
          onMove: @escaping (DrawerPlacement) -> Void = { _ in },
          pointer: @escaping () -> NSPoint = { NSEvent.mouseLocation },
          buttonHeld: @escaping () -> Bool = { NSEvent.pressedMouseButtons != 0 }) {
@@ -56,6 +57,7 @@ final class DrawerController {
         self.buttonHeld = buttonHeld
         model = DrawerModel(actions: actions)
         model.controller = self
+        tab.catStyle = catStyle
         tabWindow.identifier = .init("Mino.DrawerHandle")
         tabWindow.contentView = tab
         tab.onEnter = { [weak self] in self?.enteredTab() }

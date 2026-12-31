@@ -13,8 +13,9 @@ private func expectChecklist(_ condition: Bool, _ message: String, line: Int = #
 /// Use the real text system and the window's undo manager, without showing the
 /// panel, activating the app, sending desktop input or touching the pasteboard.
 @MainActor
-private func withChecklistEditor(_ text: String, _ exercise: (NoteEditor, () -> Note) throws -> Void) throws {
-    var note = Note(text: text, isDraft: text.isEmpty)
+private func withChecklistEditor(_ text: String, images: [NoteImage] = [],
+                                 _ exercise: (NoteEditor, () -> Note) throws -> Void) throws {
+    var note = Note(text: text, images: images, isDraft: text.isEmpty)
     let actions = NoteActions(changed: { note.edit($0) }, togglePin: {}, toggleFold: {}, close: {},
                               more: { _ in }, moved: {}, retry: {}, saveAs: {}, focused: {})
     let window = NoteWindow(note: note, actions: actions)
@@ -142,6 +143,7 @@ func testChecklist() throws {
         try verifySavedChecklist(note())
     }
     try testChecklistOrder()
+    try testChecklistImages()
     try testChecklistMotion()
     try withChecklistEditor("清单\n① 购买郁金香\n② 整理收据") { editor, note in
         guard let window = editor.window, let content = window.contentView, let manager = editor.layoutManager,
@@ -217,6 +219,65 @@ func testChecklist() throws {
                             "Wrong hit target after wrapping and scrolling")
     }
     print("PASS checkbox cursor, list conversion, stable ordering, row motion, Undo/Redo, IME, Return, Backspace and storage")
+}
+
+@MainActor
+private func testChecklistImages() throws {
+    func png(_ pixel: [UInt8]) -> Data {
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 4, bitsPerPixel: 32)!
+        bitmap.bitmapData!.update(from: pixel, count: 4)
+        return bitmap.representation(using: .png, properties: [:])!
+    }
+    let red = png([255, 0, 0, 255]), blue = png([0, 0, 255, 255])
+    func images(_ text: String, _ data: [Data]) -> [NoteImage] {
+        let offsets = text.utf16.enumerated().filter { $0.element == 0xFFFC }.map(\.offset)
+        return zip(offsets, data).map { NoteImage(offset: $0, data: $1) }
+    }
+    let item = "📌\u{FFFC}"
+    let numbered = "1. \(item)\r\n2. \(item)\n3. 下文"
+    let tasks = "☐ \(item)\r\n☐ \(item)\n☐ 下文"
+    let sorted = "☐ \(item)\r\n☐ 下文\n☑ \(item)"
+    try withChecklistEditor(numbered, images: images(numbered, [red, blue])) { editor, note in
+        editor.selectAll(nil)
+        editor.toggleChecklist()
+        let original = NoteContent(text: tasks, images: images(tasks, [red, blue]))
+        try expectChecklist(note().content == original, "Converting numbers lost an image between prefixes")
+        guard let undo = editor.undoManager else { throw ChecklistFailure("No undo manager") }
+        undo.removeAllActions()
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        editor.toggleCompletion()
+        let moved = NoteContent(text: sorted, images: images(sorted, [blue, red]))
+        try expectChecklist(note().content == moved, "Images did not follow their own duplicate tasks")
+        undo.undo()
+        try expectChecklist(note().content == original, "Undo lost a moved image")
+        undo.redo()
+        try expectChecklist(note().content == moved, "Redo lost a moved image")
+        editor.setSelectedRange(NSRange(location: (sorted as NSString).range(of: "\n☑").location, length: 0))
+        editor.insertNewline(nil)
+        editor.insertNewline(nil)
+        try expectChecklist(note().text == sorted + "\n" && note().images == moved.images,
+                            "Exiting a list lost the completed task's image")
+    }
+
+    let legacy = "☑ \(item)\r\n☐ \(item)\n☐ 下文"
+    try withChecklistEditor(legacy, images: images(legacy, [red, blue])) { editor, note in
+        editor.commitText()
+        try expectChecklist(editor.string == sorted && note().text == legacy, "Opening a list wrote it back")
+        editor.insertText("!", replacementRange: NSRange(location: sorted.utf16.count, length: 0))
+        try expectChecklist(note().images == images(sorted, [blue, red]), "Opening split images from their rows")
+    }
+
+    let titled = "今日安排\n" + tasks
+    try withChecklistEditor(titled, images: images(titled, [red, blue])) { editor, note in
+        editor.insertText("今", replacementRange: NSRange(location: 0, length: 4))
+        try expectChecklist(note().images == images("今\n" + tasks, [red, blue]), "Restyling a shorter heading lost an image")
+        editor.insertText("☑", replacementRange: NSRange(location: 2, length: 1))
+        editor.finishChecklistInput()
+        try expectChecklist(note().content == NoteContent(text: "今\n" + sorted, images: images("今\n" + sorted, [blue, red])),
+                            "Delayed reordering detached images from tasks")
+    }
 }
 
 @MainActor
